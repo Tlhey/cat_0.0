@@ -12,6 +12,7 @@ Controls:
     Space                  random action
     S                      force deep sleep
     A                      random attack
+    Y                      force yarn-ball play loop
     Q / Esc                quit
     Right click            quit
 """
@@ -40,6 +41,13 @@ WIN_H = 480
 LOOP_FPS = 60
 
 BG = (28, 24, 36)
+
+# New toy sprite. This is a separate object, not baked into the cat sheet,
+# so cat/ball depth sorting can stay correct while the ball rolls away.
+YARN_SHEET_PATH = "Free pack/yarn_ball_32_r4.png"
+YARN_DRAW_SCALE = 2  # 改这里可以整体缩放线球显示大小：3 更小，4 当前，5 更大
+YARN_SRC_RADIUS = 4  # 改这里需要重新生成 sprite；当前源图半径 4px
+YARN_SIZE = SLOT * YARN_DRAW_SCALE
 
 
 # ── Sprite sheet manifest ─────────────────────────────────────────────────────
@@ -190,6 +198,35 @@ def load_all(sheet: Image.Image, manifest: dict) -> dict:
 
     return result
 
+
+def extract_frame_with_scale(sheet: Image.Image, row: int, col: int, scale: int) -> pygame.Surface:
+    x0 = col * SLOT
+    y0 = row * SLOT
+
+    cell = sheet.crop((x0, y0, x0 + SLOT, y0 + SLOT)).convert("RGBA")
+    cell = cell.resize((SLOT * scale, SLOT * scale), Image.NEAREST)
+
+    return pygame.image.frombytes(
+        cell.tobytes(),
+        cell.size,
+        "RGBA"
+    ).convert_alpha()
+
+
+def load_yarn_strip(sheet: Image.Image) -> list:
+    """
+    yarn_ball_32_r4.png is an 8-frame horizontal strip.
+    Ball render size is controlled by YARN_DRAW_SCALE.
+    If you want the ball only slightly smaller/larger, change YARN_DRAW_SCALE.
+    If you want different pixel-art detail, change YARN_SRC_RADIUS and regenerate the PNG.
+    """
+    frames = []
+    cols = sheet.width // SLOT
+
+    for col in range(cols):
+        frames.append(extract_frame_with_scale(sheet, 0, col, YARN_DRAW_SCALE))
+
+    return frames
 
 # ── Direction helpers ─────────────────────────────────────────────────────────
 def direction_from_vector(dx: float, dy: float) -> str:
@@ -945,6 +982,449 @@ class Cat:
         self.run_to(pos, now)
 
 
+
+# ── Paw contact helpers ────────────────────────────────────────────────────────
+DIR_UNIT = {
+    "right": (1.0, 0.0),
+    "left": (-1.0, 0.0),
+    "down": (0.0, 1.0),
+    "up": (0.0, -1.0),
+    "down_left": (-0.7071, 0.7071),
+    "down_right": (0.7071, 0.7071),
+    "up_left": (-0.7071, -0.7071),
+    "up_right": (0.7071, -0.7071),
+}
+
+
+def pose_direction_from_key(key: str, fallback: str = "right") -> str:
+    if key in WALK:
+        return key
+    if key.startswith("paw_attack_"):
+        return key[len("paw_attack_"):]
+    if key.startswith("eat_"):
+        return key[len("eat_"):]
+    if key.endswith("_l"):
+        return "left"
+    if key.endswith("_r"):
+        return "right"
+    return fallback
+
+
+
+# 球心相对主动脚点的微调。单位是显示像素，不是源图像素。
+# 如果某个方向仍有 1-2 像素偏差，优先只调这里。
+YARN_CONTACT_NUDGE = {
+    "right": (0, -2),
+    "left": (0, -2),
+    "down": (0, -2),
+    "up": (0, 2),
+    "down_right": (-2, -2),
+    "down_left": (2, -2),
+    "up_right": (-2, 2),
+    "up_left": (2, 2),
+}
+
+# v4: 每个动作、每一帧都单独标脚点。
+# 坐标单位是原始 32x32 sprite 像素；运行时再乘以 SCALE。
+# 每帧 4 个点：只允许这些点参与球碰撞。
+PAW_POINTS_BY_KEY_FRAME = {'down': [[[13, 23], [14, 23], [16, 27], [18, 26]], [[13, 26], [14, 26], [16, 26], [18, 25]],
+          [[12, 26], [14, 27], [16, 23], [17, 23]], [[13, 26], [14, 26], [16, 26], [18, 25]]],
+ 'down_left': [[[13, 23], [14, 23], [18, 19], [22, 19]], [[12, 22], [14, 20], [17, 18], [22, 17]],
+               [[13, 24], [14, 24], [18, 20], [22, 20]], [[10, 23], [14, 22], [16, 21], [21, 20]],
+               [[9, 21], [14, 18], [18, 20], [20, 19]], [[10, 24], [14, 23], [16, 22], [21, 21]]],
+ 'down_right': [[[10, 21], [15, 22], [16, 23], [21, 24]], [[11, 19], [14, 20], [19, 19], [22, 21]],
+                [[10, 20], [15, 21], [16, 22], [21, 23]], [[10, 20], [14, 20], [17, 24], [19, 23]],
+                [[9, 17], [14, 18], [18, 21], [20, 22]], [[10, 19], [14, 19], [17, 23], [19, 22]]],
+ 'left': [[[10, 24], [13, 23], [20, 24], [21, 24]], [[8, 23], [12, 23], [17, 22], [22, 23]],
+          [[4, 21], [12, 20], [17, 20], [25, 21]], [[8, 23], [12, 23], [17, 22], [22, 23]],
+          [[10, 24], [14, 19], [18, 24], [22, 24]], [[7, 22], [12, 23], [17, 22], [22, 23]],
+          [[5, 21], [14, 21], [17, 21], [25, 21]], [[7, 22], [12, 23], [17, 22], [22, 23]]],
+ 'paw_attack_down': [[[15, 26], [13, 26], [18, 25], [18, 25]], [[15, 26], [13, 26], [18, 25], [18, 25]],
+                     [[15, 26], [13, 26], [18, 25], [18, 25]], [[15, 26], [13, 26], [18, 24], [20, 25]],
+                     [[18, 27], [13, 26], [14, 26], [20, 27]], [[17, 28], [13, 26], [14, 26], [14, 26]],
+                     [[14, 28], [12, 25], [17, 24], [17, 24]], [[15, 26], [13, 26], [18, 25], [18, 25]],
+                     [[15, 26], [13, 26], [18, 25], [18, 25]]],
+ 'paw_attack_down_left': [[[10, 21], [15, 23], [16, 24], [20, 24]], [[10, 21], [15, 23], [16, 24], [20, 24]],
+                          [[10, 21], [15, 23], [16, 24], [20, 24]], [[12, 24], [17, 21], [20, 24], [20, 24]],
+                          [[13, 26], [10, 21], [16, 24], [20, 24]], [[10, 21], [15, 25], [16, 26], [20, 24]],
+                          [[10, 21], [15, 22], [18, 26], [19, 26]], [[10, 21], [15, 23], [16, 24], [20, 24]],
+                          [[10, 21], [15, 23], [16, 24], [20, 24]]],
+ 'paw_attack_down_right': [[[21, 21], [11, 24], [15, 24], [17, 21]], [[21, 21], [11, 24], [15, 24], [17, 21]],
+                           [[21, 21], [11, 24], [15, 24], [17, 21]], [[19, 24], [11, 24], [16, 22], [21, 21]],
+                           [[18, 26], [11, 24], [16, 25], [21, 21]], [[21, 21], [11, 24], [15, 26], [17, 22]],
+                           [[21, 21], [12, 26], [14, 25], [17, 20]], [[21, 21], [11, 24], [15, 24], [17, 21]],
+                           [[21, 21], [11, 24], [15, 24], [17, 21]]],
+ 'paw_attack_left': [[[7, 19], [10, 24], [13, 22], [20, 24]], [[6, 17], [10, 24], [12, 23], [20, 24]],
+                     [[4, 17], [9, 24], [11, 24], [19, 23]], [[4, 17], [8, 23], [12, 23], [19, 23]],
+                     [[4, 17], [9, 22], [12, 23], [19, 23]], [[4, 17], [9, 24], [11, 24], [19, 23]],
+                     [[6, 17], [10, 24], [12, 23], [20, 24]]],
+ 'paw_attack_right': [[[24, 19], [10, 24], [12, 23], [19, 23]], [[25, 17], [10, 24], [12, 23], [19, 23]],
+                      [[27, 17], [10, 24], [12, 23], [20, 24]], [[27, 17], [10, 24], [12, 23], [20, 23]],
+                      [[27, 17], [10, 24], [12, 23], [20, 23]], [[27, 17], [10, 24], [12, 23], [20, 24]],
+                      [[25, 17], [10, 24], [12, 23], [19, 23]]],
+ 'paw_attack_up': [[[10, 12], [21, 12], [13, 26], [18, 26]], [[10, 13], [21, 13], [13, 26], [18, 26]],
+                   [[10, 13], [21, 13], [13, 26], [18, 26]], [[10, 13], [21, 13], [13, 26], [18, 26]],
+                   [[10, 13], [21, 13], [13, 26], [18, 26]]],
+ 'paw_attack_up_left': [[[11, 13], [9, 10], [12, 22], [16, 26]], [[11, 13], [10, 10], [12, 22], [16, 26]],
+                        [[11, 13], [10, 10], [12, 22], [16, 26]], [[11, 13], [10, 10], [12, 22], [16, 26]],
+                        [[11, 13], [10, 10], [12, 22], [16, 26]]],
+ 'paw_attack_up_right': [[[21, 13], [22, 10], [11, 26], [13, 26]], [[21, 13], [21, 10], [11, 26], [13, 26]],
+                         [[21, 13], [21, 10], [11, 26], [13, 26]], [[21, 13], [21, 10], [11, 26], [13, 26]],
+                         [[21, 13], [21, 10], [11, 26], [13, 26]]],
+ 'right': [[[10, 24], [12, 23], [18, 23], [22, 24]], [[8, 23], [14, 22], [20, 23], [24, 22]],
+           [[6, 21], [14, 20], [19, 20], [27, 21]], [[8, 23], [14, 22], [20, 23], [24, 22]],
+           [[9, 24], [13, 24], [19, 23], [21, 24]], [[10, 23], [14, 22], [19, 23], [24, 22]],
+           [[6, 21], [15, 21], [17, 21], [26, 21]], [[10, 23], [14, 22], [19, 23], [24, 22]]],
+ 'up': [[[10, 12], [21, 12], [13, 25], [17, 27]], [[10, 13], [21, 13], [13, 26], [18, 26]],
+        [[10, 12], [21, 12], [13, 27], [17, 24]], [[10, 13], [21, 13], [13, 26], [18, 26]]],
+ 'up_left': [[[11, 21], [16, 24], [18, 25], [20, 24]], [[8, 18], [15, 20], [18, 24], [20, 21]],
+             [[11, 22], [16, 25], [18, 26], [20, 25]], [[12, 21], [15, 24], [18, 22], [21, 25]],
+             [[13, 21], [16, 22], [21, 22], [23, 24]], [[12, 22], [15, 25], [18, 23], [21, 26]]],
+ 'up_right': [[[11, 24], [14, 25], [16, 21], [20, 21]], [[12, 24], [13, 24], [17, 19], [22, 18]],
+              [[11, 25], [14, 26], [16, 22], [20, 22]], [[10, 25], [13, 22], [16, 24], [19, 21]],
+              [[8, 24], [11, 21], [16, 22], [18, 20]], [[10, 26], [13, 23], [16, 25], [19, 22]]]}
+
+# v4: 拨球时使用的主动接触脚点。黄色 A 点用于把球贴到正在拨球的那只脚。
+ACTIVE_PAW_BY_KEY_FRAME = {'down': [[17, 27], [15, 26], [13, 27], [15, 26]],
+ 'down_left': [[11, 21], [11, 22], [13, 24], [9, 22], [9, 21], [9, 23]],
+ 'down_right': [[22, 23], [23, 20], [22, 22], [21, 21], [20, 22], [21, 20]],
+ 'left': [[7, 19], [6, 21], [3, 20], [6, 21], [7, 19], [6, 21], [4, 20], [6, 21]],
+ 'paw_attack_down': [[15, 26], [15, 26], [15, 26], [15, 26], [18, 27], [17, 28], [14, 28], [15, 26], [15, 26]],
+ 'paw_attack_down_left': [[10, 21], [10, 21], [10, 21], [12, 24], [13, 26], [10, 21], [10, 21], [10, 21], [10, 21]],
+ 'paw_attack_down_right': [[21, 21], [21, 21], [21, 21], [19, 24], [18, 26], [21, 21], [21, 21], [21, 21], [21, 21]],
+ 'paw_attack_left': [[7, 19], [6, 17], [4, 17], [4, 17], [4, 17], [4, 17], [6, 17]],
+ 'paw_attack_right': [[24, 19], [25, 17], [27, 17], [27, 17], [27, 17], [27, 17], [25, 17]],
+ 'paw_attack_up': [[16, 12], [16, 12], [16, 12], [16, 12], [16, 12]],
+ 'paw_attack_up_left': [[11, 13], [11, 13], [11, 13], [11, 13], [11, 13]],
+ 'paw_attack_up_right': [[21, 13], [21, 13], [21, 13], [21, 13], [21, 13]],
+ 'right': [[24, 19], [25, 21], [28, 20], [25, 21], [24, 19], [25, 21], [27, 20], [25, 21]],
+ 'up': [[16, 12], [16, 11], [16, 11], [16, 11]],
+ 'up_left': [[10, 10], [9, 10], [9, 10], [10, 10], [9, 10], [9, 10]],
+ 'up_right': [[21, 10], [22, 10], [22, 10], [21, 10], [22, 10], [22, 10]]}
+
+
+def _frame_index_for_key(cat, key: str, frame_idx: Optional[int] = None) -> int:
+    if key in WALK:
+        n = len(WALK[key])
+    elif key in ACTIONS:
+        n = len(ACTIONS[key])
+    else:
+        n = 1
+    if frame_idx is None:
+        frame_idx = getattr(cat, "fi", 0)
+    return int(frame_idx) % max(1, n)
+
+
+def get_paw_points_src_for_key(key: str, frame_idx: int):
+    frames = PAW_POINTS_BY_KEY_FRAME.get(key)
+    if frames:
+        return frames[frame_idx % len(frames)]
+
+    direction = pose_direction_from_key(key)
+    frames = PAW_POINTS_BY_KEY_FRAME.get(direction)
+    if frames:
+        return frames[frame_idx % len(frames)]
+
+    return [(16, 24), (12, 24), (20, 24), (16, 20)]
+
+
+def get_active_paw_src_for_key(key: str, frame_idx: int):
+    frames = ACTIVE_PAW_BY_KEY_FRAME.get(key)
+    if frames:
+        return frames[frame_idx % len(frames)]
+
+    direction = pose_direction_from_key(key)
+    ux, uy = DIR_UNIT.get(direction, (1.0, 0.0))
+    paws = get_paw_points_src_for_key(key, frame_idx)
+    return max(paws, key=lambda p: p[0] * ux + p[1] * uy)
+
+
+def get_paw_points_world(cat, pose_key: Optional[str] = None, frame_idx: Optional[int] = None):
+    key = pose_key or cat.behavior.key
+    fi = _frame_index_for_key(cat, key, frame_idx)
+    pts = get_paw_points_src_for_key(key, fi)
+    return [(cat.x + px * SCALE, cat.y + py * SCALE) for px, py in pts]
+
+
+def get_active_paw_world(cat, pose_key: Optional[str] = None, frame_idx: Optional[int] = None):
+    key = pose_key or cat.behavior.key
+    fi = _frame_index_for_key(cat, key, frame_idx)
+    px, py = get_active_paw_src_for_key(key, fi)
+    return cat.x + px * SCALE, cat.y + py * SCALE
+
+
+def choose_contact_paw(cat, ball_center, pose_key: Optional[str] = None, frame_idx: Optional[int] = None):
+    paws = get_paw_points_world(cat, pose_key=pose_key, frame_idx=frame_idx)
+    bx, by = ball_center
+    best = min(paws, key=lambda p: math.hypot(p[0] - bx, p[1] - by))
+    return best, paws
+
+
+# ── Yarn ball toy ─────────────────────────────────────────────────────────────
+class YarnBall:
+    """
+    小线球，独立 object。
+
+    可调大小：
+    - YARN_DRAW_SCALE：只改显示缩放，不用重画 sprite
+    - YARN_SRC_RADIUS：源 sprite 的半径；改这个要重新生成 yarn_ball_32_r4.png
+
+    运动：
+    - speed(t) = a - bk * t^2
+    """
+    CENTER_SRC_X = 16
+    CENTER_SRC_Y = 16
+
+    def __init__(self, frames: list):
+        self.frames = frames
+        self.x = WIN_W * 0.60
+        self.y = WIN_H * 0.58
+
+        self.fi = 0
+        self.last_frame_time = 0
+        self.frame_interval_ms = 85
+
+        self.roll_dir = (1.0, 0.0)
+        self.roll_t = 0.0
+        self.roll_a = 0.0
+        self.roll_bk = 0.0
+        self.rolling = False
+        self.last_update_time = 0
+
+    @property
+    def frame(self) -> pygame.Surface:
+        return self.frames[self.fi % len(self.frames)]
+
+    @property
+    def radius_world(self) -> float:
+        return YARN_SRC_RADIUS * YARN_DRAW_SCALE
+
+    @property
+    def center_offset_x(self) -> float:
+        return self.CENTER_SRC_X * YARN_DRAW_SCALE
+
+    @property
+    def center_offset_y(self) -> float:
+        return self.CENTER_SRC_Y * YARN_DRAW_SCALE
+
+    @property
+    def center(self) -> Tuple[float, float]:
+        return self.x + self.center_offset_x, self.y + self.center_offset_y
+
+    def set_center(self, center: Tuple[float, float]):
+        cx, cy = center
+        self.x = cx - self.center_offset_x
+        self.y = cy - self.center_offset_y
+        self._clamp_inside_window()
+
+    @property
+    def hit_rect(self) -> pygame.Rect:
+        cx, cy = self.center
+        r = int(self.radius_world + 5)
+        return pygame.Rect(int(cx - r), int(cy - r), r * 2, r * 2)
+
+    @property
+    def depth_y(self) -> float:
+        return self.center[1] + self.radius_world
+
+    def _clamp_inside_window(self):
+        r = self.radius_world
+        self.x = min(max(self.x, -self.center_offset_x + r), WIN_W - self.center_offset_x - r)
+        self.y = min(max(self.y, -self.center_offset_y + r), WIN_H - self.center_offset_y - r)
+
+    def place_near_cat(self, cat: Cat):
+        paws = get_paw_points_world(cat, pose_key=cat.direction)
+        ux, uy = DIR_UNIT.get(cat.direction, (1.0, 0.0))
+        front_paw = max(paws, key=lambda p: p[0] * ux + p[1] * uy)
+        self.align_to_paw(front_paw, cat.direction)
+
+    def align_to_paw(self, paw_point: Tuple[float, float], direction: str):
+        ux, uy = DIR_UNIT.get(direction, (1.0, 0.0))
+        nx, ny = YARN_CONTACT_NUDGE.get(direction, (0, 0))
+        # 球心 = 脚点 + 攻击方向 * 半径 + 微调。
+        cx = paw_point[0] + ux * (self.radius_world - 1) + nx
+        cy = paw_point[1] + uy * (self.radius_world - 1) + ny
+        self.set_center((cx, cy))
+
+    def kick(self, direction: str, strength_a: float = 420.0, strength_bk: float = 360.0):
+        ux, uy = DIR_UNIT.get(direction, (1.0, 0.0))
+        self.roll_dir = (ux, uy)
+        self.roll_t = 0.0
+        self.roll_a = strength_a
+        self.roll_bk = strength_bk
+        self.rolling = True
+
+    def current_speed(self) -> float:
+        return max(0.0, self.roll_a - self.roll_bk * self.roll_t * self.roll_t)
+
+    def update(self, now: int):
+        if self.last_update_time == 0:
+            self.last_update_time = now
+        dt = max(0.0, min((now - self.last_update_time) / 1000.0, 0.05))
+        self.last_update_time = now
+
+        animate = self.rolling and self.current_speed() > 15
+        if animate and now - self.last_frame_time >= self.frame_interval_ms:
+            self.fi = (self.fi + 1) % len(self.frames)
+            self.last_frame_time = now
+
+        if not self.rolling:
+            return
+
+        speed = self.current_speed()
+        if speed <= 8.0:
+            self.rolling = False
+            return
+
+        ux, uy = self.roll_dir
+        self.x += ux * speed * dt
+        self.y += uy * speed * dt
+        self.roll_t += dt
+
+        bounced = False
+        cx, cy = self.center
+        r = self.radius_world
+        if cx - r < 0:
+            cx = r
+            ux = abs(ux)
+            bounced = True
+        elif cx + r > WIN_W:
+            cx = WIN_W - r
+            ux = -abs(ux)
+            bounced = True
+
+        if cy - r < 0:
+            cy = r
+            uy = abs(uy)
+            bounced = True
+        elif cy + r > WIN_H:
+            cy = WIN_H - r
+            uy = -abs(uy)
+            bounced = True
+
+        if bounced:
+            self.set_center((cx, cy))
+            norm = math.hypot(ux, uy) or 1.0
+            self.roll_dir = (ux / norm, uy / norm)
+            self.roll_a *= 0.55
+            self.roll_t = 0.0
+        else:
+            self._clamp_inside_window()
+
+
+class ToyPlayController:
+    """
+    run to yarn -> paw-only collision -> bat -> yarn rolls -> repeat
+    """
+    def __init__(self, cat: Cat, yarn: YarnBall):
+        self.cat = cat
+        self.yarn = yarn
+        self.active = False
+        self.state = "idle"
+        self.remaining_bats = 0
+        self.last_state_time = 0
+
+    def start(self, now: int, bats: int = 3):
+        self.active = True
+        self.remaining_bats = bats
+        self.state = "running"
+        self._run_to_yarn(now)
+
+    def _compute_run_target(self):
+        bx, by = self.yarn.center
+        cx, cy = self.cat.center
+        direction = direction_from_vector(bx - cx, by - cy)
+        ux, uy = DIR_UNIT.get(direction, (1.0, 0.0))
+
+        attack_key = paw_key_from_direction(direction)
+        seq_len = len(ACTIONS.get(attack_key, [])) or 1
+        contact_frame = min(seq_len // 2, seq_len - 1)
+        px_src, py_src = get_active_paw_src_for_key(attack_key, contact_frame)
+
+        nx, ny = YARN_CONTACT_NUDGE.get(direction, (0, 0))
+        desired_paw_x = bx - ux * (self.yarn.radius_world - 1) - nx
+        desired_paw_y = by - uy * (self.yarn.radius_world - 1) - ny
+
+        target_center_x = desired_paw_x - px_src * SCALE + CAT_SIZE / 2
+        target_center_y = desired_paw_y - py_src * SCALE + CAT_SIZE / 2
+        target_center_x = min(max(target_center_x, CAT_SIZE / 2), WIN_W - CAT_SIZE / 2)
+        target_center_y = min(max(target_center_y, CAT_SIZE / 2), WIN_H - CAT_SIZE / 2)
+        return direction, (target_center_x, target_center_y)
+
+    def _run_to_yarn(self, now: int):
+        direction, target_center = self._compute_run_target()
+        self.cat.set_behavior(
+            Behavior(
+                name="run_to_yarn",
+                kind="walk",
+                key=direction,
+                frame_interval_ms=random.randint(55, 80),
+                move_mode="target",
+                speed=random.uniform(6.5, 9.2),
+                target=target_center,
+                duration_ms=8000,
+                interruptible=True,
+            ),
+            now,
+        )
+        self.state = "running"
+        self.last_state_time = now
+
+    def _start_bat(self, now: int):
+        bx, by = self.yarn.center
+        cx, cy = self.cat.center
+        direction = direction_from_vector(bx - cx, by - cy)
+        key = paw_key_from_direction(direction)
+
+        self.cat.direction = direction
+        seq_len = len(ACTIONS.get(key, [])) or 1
+        contact_frame = min(seq_len // 2, seq_len - 1)
+        paw = get_active_paw_world(self.cat, pose_key=key, frame_idx=contact_frame)
+        self.yarn.align_to_paw(paw, direction)
+
+        self.cat.start_action(
+            key=key,
+            now=now,
+            name="bat_yarn",
+            frame_interval_ms=random.randint(60, 90),
+            repeat=1,
+        )
+        self.state = "batting"
+        self.last_state_time = now
+
+    def _paw_has_collision(self):
+        _, paws = choose_contact_paw(self.cat, self.yarn.center)
+        bx, by = self.yarn.center
+        hit_dist = self.yarn.radius_world + 7
+        return any(math.hypot(px - bx, py - by) <= hit_dist for px, py in paws)
+
+    def update(self, now: int):
+        if not self.active:
+            return
+
+        if self.state == "running":
+            if self._paw_has_collision() or self.cat.behavior.name != "run_to_yarn":
+                self._start_bat(now)
+
+        elif self.state == "batting":
+            key = self.cat.behavior.key
+            paw = get_active_paw_world(self.cat, pose_key=key, frame_idx=self.cat.fi)
+            self.yarn.align_to_paw(paw, self.cat.direction)
+
+            if self.cat.behavior.name != "bat_yarn":
+                self.yarn.kick(self.cat.direction)
+                self.remaining_bats -= 1
+                self.state = "rolling"
+                self.last_state_time = now
+
+        elif self.state == "rolling":
+            if not self.yarn.rolling:
+                if self.remaining_bats > 0:
+                    self._run_to_yarn(now)
+                else:
+                    self.active = False
+                    self.state = "idle"
+
 # ── Main ──────────────────────────────────────────────────────────────────────
 def main():
     sheet = Image.open(SHEET_PATH).convert("RGBA")
@@ -959,7 +1439,13 @@ def main():
     walk_frames = load_all(sheet, WALK)
     action_frames = load_all(sheet, ACTIONS)
 
+    yarn_sheet = Image.open(YARN_SHEET_PATH).convert("RGBA")
+    yarn_frames = load_yarn_strip(yarn_sheet)
+
     cat = Cat(walk_frames, action_frames)
+    yarn = YarnBall(yarn_frames)
+    yarn.place_near_cat(cat)
+    toy = ToyPlayController(cat, yarn)
 
     clock = pygame.time.Clock()
 
@@ -970,6 +1456,7 @@ def main():
 
     drag_threshold = 6
     did_drag = False
+    show_paws = False
 
     while True:
         now = pygame.time.get_ticks()
@@ -994,6 +1481,12 @@ def main():
                     mouse_pos = pygame.mouse.get_pos()
                     cat.start_random_attack(now, target=mouse_pos)
 
+                elif ev.key == pygame.K_y:
+                    toy.start(now)
+
+                elif ev.key == pygame.K_p:
+                    show_paws = not show_paws
+
             elif ev.type == pygame.MOUSEBUTTONDOWN:
                 if ev.button == 1:
                     dragging = True
@@ -1013,7 +1506,9 @@ def main():
                     up_pos = pygame.mouse.get_pos()
 
                     if not did_drag:
-                        if cat.rect.collidepoint(up_pos):
+                        if yarn.hit_rect.collidepoint(up_pos):
+                            toy.start(now)
+                        elif cat.rect.collidepoint(up_pos):
                             cat.handle_cat_touch(up_pos, now)
                         else:
                             cat.handle_world_click(up_pos, now)
@@ -1034,9 +1529,28 @@ def main():
                     )
 
         cat.update(now)
+        yarn.update(now)
+        toy.update(now)
 
         screen.fill(BG)
-        screen.blit(cat.frame, (int(cat.x), int(cat.y)))
+
+        drawables = [
+            (cat.y + CAT_SIZE * 0.82, cat.frame, (int(cat.x), int(cat.y))),
+            (yarn.depth_y, yarn.frame, (int(yarn.x), int(yarn.y))),
+        ]
+
+        for _, surf, pos in sorted(drawables, key=lambda item: item[0]):
+            screen.blit(surf, pos)
+
+        if show_paws:
+            # Press P to show four paw anchors (red), active batting paw (yellow), and ball radius (white).
+            for px, py in get_paw_points_world(cat):
+                pygame.draw.circle(screen, (255, 40, 40), (int(px), int(py)), 5, 2)
+            ax, ay = get_active_paw_world(cat)
+            pygame.draw.circle(screen, (255, 215, 0), (int(ax), int(ay)), 7, 2)
+            cx, cy = yarn.center
+            pygame.draw.circle(screen, (255, 255, 255), (int(cx), int(cy)), int(yarn.radius_world), 1)
+
         pygame.display.flip()
 
         clock.tick(LOOP_FPS)
