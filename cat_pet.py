@@ -18,6 +18,8 @@ Controls:
 """
 
 import sys
+import os
+import time
 import math
 import random
 from dataclasses import dataclass
@@ -48,6 +50,13 @@ YARN_SHEET_PATH = "Free pack/yarn_ball_32_r4.png"
 YARN_DRAW_SCALE = 2  # 改这里可以整体缩放线球显示大小：3 更小，4 当前，5 更大
 YARN_SRC_RADIUS = 4  # 改这里需要重新生成 sprite；当前源图半径 4px
 YARN_SIZE = SLOT * YARN_DRAW_SCALE
+
+# 球被踢出时的初始速度 = 猫运动速度 × 此系数
+KICK_SPEED_FACTOR = 52.0
+# 球滚动指数衰减常数 (1/s)，越大停得越快
+ROLL_DECAY = 2.0
+
+STATE_PATH = "cat_state.json"
 
 
 # ── Sprite sheet manifest ─────────────────────────────────────────────────────
@@ -133,6 +142,9 @@ ACTIONS = {
 
     # ON HIND LEGS
     "on_hind_legs": [(52, c) for c in range(4)],
+
+    # 拎起过渡（on_hind_legs 前 3 帧站立）+ 静态悬空用 attack_ready
+    "lift_rise": [(52, c) for c in range(3)],
 }
 
 
@@ -160,6 +172,7 @@ class Behavior:
     move_mode: str = "still"  # still / direction / target / away_from
     speed: float = 0.0
     target: Optional[Tuple[float, float]] = None
+    move_angle: Optional[float] = None  # direction 模式任意角度移动（弧度）；None 则退化到 key 的 8 方向
 
     # duration / repeat
     duration_ms: Optional[int] = None
@@ -234,7 +247,7 @@ def direction_from_vector(dx: float, dy: float) -> str:
     屏幕坐标：x 向右，y 向下。
     返回 WALK 的方向 key。
     """
-    if abs(dx) < 1 and abs(dy) < 1:
+    if abs(dx) < 1e-6 and abs(dy) < 1e-6:
         return random.choice(list(WALK.keys()))
 
     angle = math.degrees(math.atan2(dy, dx))
@@ -323,6 +336,28 @@ class Cat:
         self.touch_times = []
         self.sleep_key_memory = "sleep_3_l"
 
+        # ── §0 地基：动机 / 特质 / 关系 ──
+        self.motives = {"fun": 0.6, "energy": 0.75, "social": 0.5, "patience": 1.0}
+        self.traits = {
+            "lazy": random.uniform(0.6, 1.0),       # 低精力：懒
+            "energetic": random.uniform(0.0, 0.25), # 低精力：不旺盛
+            "skittish": random.uniform(0.2, 0.5),
+            "affectionate": random.uniform(0.4, 0.7),
+            "curious": random.uniform(0.2, 0.5),
+        }
+        self.relationship = 0.3
+        self.last_motives_time = 0
+        self.toy = None  # 由 main 注入，用于自主玩球
+        self.sound = None  # 由 main 注入，用于发声
+        # §4 hiding / §5 中断恢复 / §8 情境记忆
+        self.hiding = False
+        self.hide_until = 0
+        self.pending_resume = None
+        self.bad_places = []   # [(x, y, expire_ms), ...]
+        self.good_places = []
+        self.lifted = False    # 被拎起悬空
+        self.lift_phase = None  # rising（过渡）/ holding（静态）
+
         self.start_slow_patrol(pygame.time.get_ticks())
 
     @property
@@ -354,9 +389,140 @@ class Cat:
         self.behavior_start_time = now
 
     def update(self, now: int):
+        if self.hiding:
+            if now >= self.hide_until:
+                self._come_back(now)
+            return
+        if self.lifted:
+            self._update_motives(now)
+            self._update_animation(now)
+            # 过渡动画播完 → 切静态悬空
+            if self.lift_phase == "rising" and self.loop_count >= 1:
+                self.lift_phase = "holding"
+                self.set_behavior(Behavior(
+                    name="lifted", kind="action", key="attack_ready",
+                    frame_interval_ms=9999, move_mode="still",
+                    duration_ms=999999, interruptible=False), now)
+            return
+        self._update_motives(now)
         self._update_animation(now)
         self._update_movement()
         self._check_finish(now)
+
+    # ── Motives (§0) ───────────────────────────────────────────────────────────
+    def _update_motives(self, now: int):
+        # 始终先 clamp + 清理（第一次 update 和外部/load 越界也兜住）
+        for k in ("fun", "energy", "social", "patience"):
+            self.motives[k] = max(0.0, min(1.0, self.motives[k]))
+        self.bad_places = [p for p in self.bad_places if now < p[2]]
+        self.good_places = [p for p in self.good_places if now < p[2]]
+        if self.last_motives_time == 0:
+            self.last_motives_time = now
+            return
+        dt = max(0.0, min((now - self.last_motives_time) / 1000.0, 0.05))
+        self.last_motives_time = now
+        if dt <= 0:
+            return
+
+        m = self.motives
+        t = self.traits
+        name = self.behavior.name if self.behavior else ""
+        dm = dt / 60.0  # 速率单位"每分钟"，折算到 dt 秒
+
+        # traits 乘子
+        e_dec = 1.0 + 0.5 * t["energetic"] - 0.4 * t["lazy"]      # 精力旺盛能耗快，懒者慢
+        f_dec = 1.0 + 0.5 * t["energetic"] + 0.3 * t["curious"]   # 好动好奇易无聊
+        s_dec = 1.0 - 0.5 * t["affectionate"]                     # 黏人者不易孤独
+
+        # 默认缓变（每分钟）
+        m["patience"] += 0.15 * dm                                 # ~7 分钟回满
+        m["fun"]      -= 0.05 * f_dec * dm                         # ~20 分钟无聊
+        m["social"]   -= 0.02 * s_dec * dm                         # ~50 分钟孤独
+        m["energy"]   -= 0.02 * e_dec * dm                         # 基础代谢
+        # 移动消耗：速度越快 energy 掉越多
+        if self.behavior.kind == "walk" and self.behavior.speed > 0:
+            m["energy"] -= self.behavior.speed * 0.06 * dm
+
+        # 按当前行为叠加
+        if name in ("deep_sleep", "light_sleep", "sleep_purr_fast"):
+            m["energy"]   += 0.20 * dm + 0.10 * e_dec * dm         # 睡觉回精力，~5 分钟回满
+            m["patience"] += 0.02 * dm
+        elif name == "bat_yarn":
+            m["fun"]    += 0.30 * dm                               # 玩球回 fun，~3 分钟回满
+            m["energy"] -= 0.04 * dm
+        elif name == "purr_touched":
+            m["social"] += 0.12 * dm
+            self.relationship = min(1.0, self.relationship + 0.04 * dm)
+        elif name == "fast_run":
+            m["fun"]     += 0.03 * dm                              # energy 已由速度消耗覆盖
+        elif name == "annoyed_hiss":
+            self.relationship = max(0.0, self.relationship - 0.05 * dm)
+
+        # clamp 0~1
+        for k in ("fun", "energy", "social", "patience"):
+            m[k] = max(0.0, min(1.0, m[k]))
+
+        # §9 偶发发声：低 fun 饥饿叫、低 fun+social 不满
+        if random.random() < 0.002:
+            if m["fun"] < 0.15:
+                self._snd("hungry", 8.0)
+            elif m["fun"] < 0.25 and m["social"] < 0.25:
+                self._snd("unhappy", 8.0)
+
+    # ── Helpers (§4/§6/§8/§9) ─────────────────────────────────────────────────
+    def _snd(self, name, cooldown=1.5):
+        if self.sound is not None:
+            self.sound.play(name, cooldown)
+
+    def _day_phase(self):
+        h = time.localtime().tm_hour
+        if 5 <= h < 8:   return "dawn"
+        if 8 <= h < 17:  return "day"
+        if 17 <= h < 20: return "dusk"
+        return "night"
+
+    def _go_hiding(self, now):
+        self.hiding = True
+        self.hide_until = now + random.randint(10000, 40000)
+        self._snd("unhappy", 3.0)
+
+    def _come_back(self, now):
+        edge = random.choice(["top", "bottom", "left", "right"])
+        if edge == "top":       self.x, self.y = random.randint(0, WIN_W - CAT_SIZE), 0
+        elif edge == "bottom":  self.x, self.y = random.randint(0, WIN_W - CAT_SIZE), WIN_H - CAT_SIZE
+        elif edge == "left":    self.x, self.y = 0, random.randint(0, WIN_H - CAT_SIZE)
+        else:                   self.x, self.y = WIN_W - CAT_SIZE, random.randint(0, WIN_H - CAT_SIZE)
+        self.hiding = False
+        self.motives["social"] *= 0.7   # 冷淡期
+        self.motives["patience"] = max(self.motives["patience"], 0.5)
+        self.start_slow_patrol(now)
+
+    def _resume_named(self, name, now):
+        if name in ("slow_patrol", "walk_change_direction"):
+            self.start_slow_patrol(now)
+        elif name == "fast_run":
+            self.start_fast_run(now)
+        elif name == "deep_sleep":
+            self.start_deep_sleep(now)
+        else:
+            self.start_slow_patrol(now)
+
+    def lift(self, now):
+        # 被拎起：先播 on_hind_legs 前 3 帧站立过渡，再切 attack_ready 静态悬空
+        self.lifted = True
+        self.lift_phase = "rising"
+        self.set_behavior(Behavior(
+            name="lift_rise", kind="action", key="lift_rise",
+            frame_interval_ms=120, move_mode="still",
+            repeat=1, interruptible=False), now)
+
+    def drop(self, now):
+        # 松手放下：落回窗口内，恢复自主行为
+        self.lifted = False
+        self.lift_phase = None
+        self.x = max(0.0, min(self.x, WIN_W - CAT_SIZE))
+        self.y = max(0.0, min(self.y, WIN_H - CAT_SIZE))
+        self.start_slow_patrol(now)
 
     # ── Animation ─────────────────────────────────────────────────────────────
     def _current_seq_len(self) -> int:
@@ -405,7 +571,11 @@ class Cat:
             return
 
         if b.move_mode == "direction":
-            vx, vy = self._direction_vector(b.key)
+            if b.move_angle is not None:
+                vx = math.cos(b.move_angle)
+                vy = math.sin(b.move_angle)
+            else:
+                vx, vy = self._direction_vector(b.key)
 
         elif b.move_mode == "target" and b.target is not None:
             cx, cy = self.center
@@ -473,9 +643,31 @@ class Cat:
             bounced = True
 
         if bounced and self.behavior.kind == "walk":
-            self.direction = opposite_direction(self.behavior.key)
-            self.behavior.key = self.direction
+            # §4 烦躁爆表且关系差 → 跑出屏幕躲起来
+            if self.motives["patience"] < 0.1 and self.relationship < 0.2 and not self.hiding:
+                self._go_hiding(pygame.time.get_ticks())
+                return
+            if self.behavior.move_angle is not None:
+                self.behavior.move_angle = (self.behavior.move_angle + math.pi) % (2 * math.pi)
+                new_dir = direction_from_vector(math.cos(self.behavior.move_angle), math.sin(self.behavior.move_angle))
+                self.behavior.key = new_dir
+                self.direction = new_dir
+            else:
+                self.direction = opposite_direction(self.behavior.key)
+                self.behavior.key = self.direction
             self.fi = 0
+
+        # §12 边缘蹭脸标记地盘
+        if not bounced and self.behavior.kind == "walk":
+            near = (self.x < 16 or self.x > WIN_W - CAT_SIZE - 16 or
+                    self.y < 16 or self.y > WIN_H - CAT_SIZE - 16)
+            if near and random.random() < 0.002:
+                self.relationship = min(1.0, self.relationship + 0.01)
+                self.start_action(
+                    key=random.choice(["wash_sit", "wash_stand"]),
+                    now=pygame.time.get_ticks(), name="mark_edge",
+                    frame_interval_ms=150, repeat=3,
+                )
 
     # ── Finish logic ──────────────────────────────────────────────────────────
     def _check_finish(self, now: int):
@@ -512,6 +704,13 @@ class Cat:
         if name == "deep_sleep":
             self.wake_up_sequence(now)
 
+        elif name == "light_sleep":
+            # 浅睡结束：转深睡或醒
+            if random.random() < 0.5:
+                self.start_deep_sleep(now)
+            else:
+                self.wake_up_sequence(now)
+
         elif name == "sleep_purr_fast":
             self.resume_deep_sleep(now)
 
@@ -536,32 +735,133 @@ class Cat:
                 repeat=5,
             )
 
+        elif name in ("wake_yawn", "woken_up", "sleepy_reply"):
+            # §11 醒来后理毛
+            if random.random() < 0.5:
+                self.start_action(
+                    key=random.choice(["wash_sit", "wash_stand"]),
+                    now=now, name="wake_wash",
+                    frame_interval_ms=150, repeat=5,
+                )
+            else:
+                self.start_slow_patrol(now)
         else:
-            self.start_slow_patrol(now)
+            # §5 中断恢复：有几率回去继续被打断的事
+            if self.pending_resume and random.random() < 0.35:
+                rname = self.pending_resume
+                self.pending_resume = None
+                self._resume_named(rname, now)
+            else:
+                self.pending_resume = None
+                self.start_slow_patrol(now)
 
     def _maybe_auto_behavior(self, now: int):
+        # toy 控制的行为不被自主切换打断
+        if self.behavior.name in ("run_to_yarn", "bat_yarn"):
+            return
         if now - self.last_auto_change < self.next_auto_change_after:
             return
 
         self.last_auto_change = now
         self.next_auto_change_after = random.randint(2500, 7000)
+        self.choose_behavior_by_utility(now)
 
-        roll = random.random()
+    def choose_behavior_by_utility(self, now: int):
+        """§1 效用驱动：对候选行为算分，选最高（带 ±10% 扰动）。"""
+        m = self.motives
+        t = self.traits
+        jitter = lambda: random.uniform(-0.1, 0.1)
 
-        if roll < 0.20:
-            self.start_random_action(now)
-        elif roll < 0.36:
-            self.start_slow_patrol(now)
-        elif roll < 0.45:
-            self.start_fast_run(now)
-        elif roll < 0.52:
+        candidates = []
+
+        # deep_sleep：energy 越低越想睡（懒猫基础分高）
+        s = 0.25 + (1.0 - m["energy"]) * 1.3 * (1.0 + 0.5 * t["lazy"]) * (1.0 - 0.4 * t["energetic"])
+        candidates.append(("deep_sleep", s + jitter()))
+
+        # play_yarn：fun 越低越想玩（需 toy 在场且未激活）
+        if self.toy is not None and not self.toy.active:
+            s = (1.0 - m["fun"]) * 1.6 * (1.0 + 0.4 * t["curious"] + 0.3 * t["energetic"]) * (1.0 - 0.6 * t["lazy"])
+            candidates.append(("play_yarn", s + jitter()))
+
+        # fast_run：精力旺盛想跑（低精力猫少跑）
+        s = m["energy"] * m["fun"] * 0.4 * (1.0 + 0.6 * t["energetic"]) * (1.0 - 0.5 * t["lazy"])
+        candidates.append(("fast_run", s + jitter()))
+
+        # wash：放松理毛（懒猫爱舔毛）
+        s = 0.45 + 0.35 * m["patience"] * (0.5 + m["energy"] * 0.5)
+        candidates.append(("wash", s + jitter()))
+
+        # meow_idle：social 低想讨关注
+        s = 0.25 + (1.0 - m["social"]) * 0.6
+        candidates.append(("meow_idle", s + jitter()))
+
+        # slow_patrol：基础闲逛（低精力少逛）
+        s = 0.3 + m["energy"] * 0.15
+        candidates.append(("slow_patrol", s + jitter()))
+
+        # §7 idle 微动作：偶发 scratch/yawn
+        s = 0.2 + 0.3 * (0.5 + m["energy"] * 0.5)
+        candidates.append(("idle_micro", s + jitter()))
+
+        # §6 作息节律修正
+        phase = self._day_phase()
+        def _pm(n):
+            if phase == "night":
+                if n == "deep_sleep": return 1.5
+                if n in ("play_yarn", "fast_run"): return 0.4
+                return 0.7
+            if phase in ("dawn", "dusk"):
+                if n in ("play_yarn", "fast_run", "slow_patrol"): return 1.4
+                return 1.0
+            return 1.0
+        candidates = [(n, sc * _pm(n)) for n, sc in candidates]
+
+        best = max(candidates, key=lambda c: c[1])[0]
+
+        if best == "deep_sleep":
             self.start_deep_sleep(now)
+        elif best == "play_yarn":
+            self.toy.start(now)
+        elif best == "fast_run":
+            self.start_fast_run(now)
+        elif best == "wash":
+            self.start_action(
+                key=random.choice(["wash_sit", "wash_stand", "wash_lie"]),
+                now=now, name="random_wash",
+                frame_interval_ms=random.randint(130, 180), repeat=5,
+            )
+        elif best == "meow_idle":
+            self._snd("ask_pet", 4.0)
+            self.start_action(
+                key=random.choice(["meow_sit", "meow_stand", "meow_lie"]),
+                now=now, name="random_meow",
+                frame_interval_ms=random.randint(120, 170), repeat=4,
+            )
+        elif best == "idle_micro":
+            self.start_action(
+                key=random.choice(["scratch_l", "scratch_r", "yawn_sit", "yawn_stand"]),
+                now=now, name="idle_micro",
+                frame_interval_ms=random.randint(130, 180), repeat=2,
+            )
         else:
-            self.change_walk_direction(now)
+            self.start_slow_patrol(now)
 
     # ── High level behaviors ─────────────────────────────────────────────────
     def start_slow_patrol(self, now: int):
-        direction = random.choice(list(self.walk_frames.keys()))
+        # §12 偏好高处（窗口顶部）：40% 选上半角度
+        if random.random() < 0.4:
+            angle = random.uniform(-math.pi, 0)
+        else:
+            angle = random.uniform(0, 2 * math.pi)
+        # §8 避开不愉快地点
+        for bx, by, _ in self.bad_places:
+            dx, dy = bx - self.x, by - self.y
+            if math.hypot(dx, dy) < 120:
+                bad_angle = math.atan2(dy, dx)
+                if abs((angle - bad_angle + math.pi) % (2 * math.pi) - math.pi) < math.pi / 2:
+                    angle = (angle + math.pi) % (2 * math.pi)
+                    break
+        direction = direction_from_vector(math.cos(angle), math.sin(angle))
 
         self.set_behavior(
             Behavior(
@@ -570,7 +870,8 @@ class Cat:
                 key=direction,
                 frame_interval_ms=random.randint(180, 260),
                 move_mode="direction",
-                speed=random.uniform(1.8, 3.4),
+                speed=random.uniform(0.3, 0.7),
+                move_angle=angle,
                 duration_ms=random.randint(3000, 7000),
                 interruptible=True,
             ),
@@ -578,16 +879,18 @@ class Cat:
         )
 
     def start_fast_run(self, now: int):
-        direction = random.choice(list(self.walk_frames.keys()))
+        angle = random.uniform(0, 2 * math.pi)
+        direction = direction_from_vector(math.cos(angle), math.sin(angle))
 
         self.set_behavior(
             Behavior(
                 name="fast_run",
                 kind="walk",
                 key=direction,
-                frame_interval_ms=random.randint(55, 85),
+                frame_interval_ms=random.randint(70, 100),
                 move_mode="direction",
-                speed=random.uniform(6.0, 10.0),
+                speed=random.uniform(1.0, 2.0),
+                move_angle=angle,
                 duration_ms=random.randint(1500, 3500),
                 interruptible=True,
             ),
@@ -595,10 +898,13 @@ class Cat:
         )
 
     def change_walk_direction(self, now: int):
-        direction = random.choice([
-            d for d in self.walk_frames
-            if d != self.direction
-        ])
+        # 选一个与当前移动方向夹角较大的新角度，避免原地来回抖
+        cur_angle = self.behavior.move_angle if (self.behavior and self.behavior.move_angle is not None) else 0.0
+        angle = random.uniform(0, 2 * math.pi)
+        diff = abs((angle - cur_angle + math.pi) % (2 * math.pi) - math.pi)
+        if diff < math.pi / 2:
+            angle = (angle + math.pi) % (2 * math.pi)
+        direction = direction_from_vector(math.cos(angle), math.sin(angle))
 
         self.set_behavior(
             Behavior(
@@ -607,7 +913,8 @@ class Cat:
                 key=direction,
                 frame_interval_ms=random.randint(120, 200),
                 move_mode="direction",
-                speed=random.uniform(2.5, 5.5),
+                speed=random.uniform(0.6, 1.2),
+                move_angle=angle,
                 duration_ms=random.randint(2500, 5500),
                 interruptible=True,
             ),
@@ -624,9 +931,9 @@ class Cat:
                 name="run_to_target",
                 kind="walk",
                 key=direction,
-                frame_interval_ms=random.randint(55, 80),
+                frame_interval_ms=random.randint(70, 95),
                 move_mode="target",
-                speed=random.uniform(7.0, 11.0),
+                speed=random.uniform(1.5, 2.5),
                 target=target,
                 duration_ms=8000,
                 interruptible=True,
@@ -669,15 +976,15 @@ class Cat:
             "sleep_3_l", "sleep_3_r",
             "sleep_4_l", "sleep_4_r",
         ])
-
+        deep = random.random() < 0.6   # 60% 深睡，40% 浅睡
         self.set_behavior(
             Behavior(
-                name="deep_sleep",
+                name="deep_sleep" if deep else "light_sleep",
                 kind="action",
                 key=self.sleep_key_memory,
-                frame_interval_ms=3000,
+                frame_interval_ms=1500 if deep else 1000,   # 深睡 1.5s/帧、浅睡 1s/帧
                 move_mode="still",
-                duration_ms=60000,
+                duration_ms=60000 if deep else random.randint(10000, 20000),
                 interruptible=True,
             ),
             now,
@@ -689,7 +996,7 @@ class Cat:
                 name="deep_sleep",
                 kind="action",
                 key=self.sleep_key_memory,
-                frame_interval_ms=3000,
+                frame_interval_ms=1500,
                 move_mode="still",
                 duration_ms=60000,
                 interruptible=True,
@@ -721,6 +1028,8 @@ class Cat:
         )
 
     def purr_when_touched(self, now: int):
+        self.good_places.append((self.x, self.y, pygame.time.get_ticks() + 120000))
+        self._snd("purr", 2.0)
         key = eat_key_from_direction(self.direction)
 
         self.set_behavior(
@@ -740,6 +1049,7 @@ class Cat:
         roll = random.random()
 
         if roll < 0.35:
+            self._snd("meow", 3.0)
             self.start_action(
                 key=random.choice(["meow_sit", "meow_stand"]),
                 now=now,
@@ -892,9 +1202,9 @@ class Cat:
                 name="run_away",
                 kind="walk",
                 key=away_dir,
-                frame_interval_ms=random.randint(55, 85),
+                frame_interval_ms=random.randint(70, 95),
                 move_mode="away_from",
-                speed=random.uniform(7.0, 10.0),
+                speed=random.uniform(1.5, 2.5),
                 target=target,
                 duration_ms=2200,
                 interruptible=False,
@@ -904,54 +1214,67 @@ class Cat:
 
     # ── Input reactions ───────────────────────────────────────────────────────
     def handle_cat_touch(self, pos: Tuple[int, int], now: int):
+        if self.hiding:
+            return
         self.last_touch_pos = pos
 
-        self.touch_times = [
-            t for t in self.touch_times
-            if now - t <= 10000
-        ]
-        self.touch_times.append(now)
+        # §5 记下被打断的可恢复行为
+        if (self.behavior and self.behavior.interruptible
+                and self.behavior.name not in ("purr_touched", "annoyed_hiss", "run_away", "woken_up")):
+            self.pending_resume = self.behavior.name
 
-        # 10 秒内摸太多次：不耐烦
-        if len(self.touch_times) >= 6:
-            self.touch_times.clear()
-            self.start_action(
-                key=random.choice(["hiss_l", "hiss_r"]),
-                now=now,
-                name="annoyed_hiss",
-                frame_interval_ms=100,
-                repeat=3,
-            )
-            return
+        # 每次摸扣耐心（skittish 扣得多）；睡着时不动 patience
+        if self.behavior.name != "deep_sleep":
+            self.motives["patience"] = max(0.0, self.motives["patience"] - 0.08 * (1.0 + 0.8 * self.traits["skittish"]))
 
-        # 睡觉时被摸：呼噜变快，但不立刻醒
+        # §3 玩球中被打断：大概率不理继续玩，小概率转移注意
+        if self.toy is not None and self.toy.active:
+            if random.random() < 0.80:
+                return
+            self.toy.stop(now)
+
+        # 睡觉时被摸：呼噜变快或被吵醒（不掉 patience，social 回升）
         if self.behavior.name == "deep_sleep":
-            if len(self.touch_times) >= 3:
-                self.touch_times.clear()
+            self.motives["social"] = min(1.0, self.motives["social"] + 0.03)
+            if self.motives["patience"] < 0.3 or random.random() < 0.3:
+                self._snd("trouble", 3.0)
                 self.start_action(
                     key=random.choice(["yawn_lie", "meow_lie"]),
-                    now=now,
-                    name="woken_up",
-                    frame_interval_ms=170,
-                    repeat=2,
+                    now=now, name="woken_up",
+                    frame_interval_ms=170, repeat=2,
                 )
             else:
                 self.sleep_purr_fast(now)
             return
 
-        # 走路时被摸：停下来打呼噜 5 秒
-        if self.behavior.kind == "walk":
-            self.purr_when_touched(now)
-            return
+        # §2 效用三选一：accept / hiss / walk_away
+        p = self.motives["patience"]
+        s = self.motives["social"]
+        r = self.relationship
+        jitter = lambda: random.uniform(-0.1, 0.1)
+        accept = (p * 0.5 + s * 0.3 + r * 0.4) * (1.0 + jitter())
+        hiss   = (1.0 - p) * 1.2 * (1.0 + jitter())
+        walk   = (1.0 - p) * (1.0 - r) * 1.2 * (1.0 + jitter())
 
-        # 普通动作时被摸：高概率打呼噜，小概率拍一下
-        roll = random.random()
-        if roll < 0.75:
+        best = max([("accept", accept), ("hiss", hiss), ("walk", walk)], key=lambda c: c[1])[0]
+
+        if best == "accept":
             self.purr_when_touched(now)
+        elif best == "hiss":
+            self.bad_places.append((self.x, self.y, pygame.time.get_ticks() + 60000))
+            self._snd("hiss", 2.0)
+            self.start_action(
+                key=random.choice(["hiss_l", "hiss_r"]),
+                now=now, name="annoyed_hiss",
+                frame_interval_ms=100, repeat=3,
+            )
         else:
-            self.start_random_attack(now, target=pos)
+            self._snd("unhappy", 3.0)
+            self.run_away_from_last_touch(now)
 
     def handle_world_click(self, pos: Tuple[int, int], now: int):
+        if self.hiding:
+            return
         # 如果正在深睡，小猫可能假装没听见
         if self.behavior.name == "deep_sleep":
             roll = random.random()
@@ -981,6 +1304,30 @@ class Cat:
 
         self.run_to(pos, now)
 
+    # ── 状态持久化 (§0) ──
+    def save_state(self, path: str):
+        import json
+        data = {
+            "motives": self.motives,
+            "traits": self.traits,
+            "relationship": self.relationship,
+        }
+        try:
+            with open(path, "w") as f:
+                json.dump(data, f)
+        except Exception:
+            pass
+
+    def load_state(self, path: str):
+        import json
+        try:
+            with open(path) as f:
+                data = json.load(f)
+            self.motives = data.get("motives", self.motives)
+            self.traits = data.get("traits", self.traits)
+            self.relationship = data.get("relationship", self.relationship)
+        except Exception:
+            pass
 
 
 # ── Paw contact helpers ────────────────────────────────────────────────────────
@@ -1170,7 +1517,8 @@ class YarnBall:
     - YARN_SRC_RADIUS：源 sprite 的半径；改这个要重新生成 yarn_ball_32_r4.png
 
     运动：
-    - speed(t) = a - bk * t^2
+    - speed(t) = a * exp(-decay * t)   指数衰减
+    - a 与猫的运动速度成正比 (cat_speed * KICK_SPEED_FACTOR)
     """
     CENTER_SRC_X = 16
     CENTER_SRC_Y = 16
@@ -1186,8 +1534,8 @@ class YarnBall:
 
         self.roll_dir = (1.0, 0.0)
         self.roll_t = 0.0
-        self.roll_a = 0.0
-        self.roll_bk = 0.0
+        self.roll_a = 0.0          # 初始速度 (px/s)
+        self.roll_decay = ROLL_DECAY  # 指数衰减常数 (1/s)
         self.rolling = False
         self.last_update_time = 0
 
@@ -1246,16 +1594,26 @@ class YarnBall:
         cy = paw_point[1] + uy * (self.radius_world - 1) + ny
         self.set_center((cx, cy))
 
-    def kick(self, direction: str, strength_a: float = 420.0, strength_bk: float = 360.0):
+    def kick(self, direction: str, cat_speed: float = 8.0, decay: float = ROLL_DECAY):
         ux, uy = DIR_UNIT.get(direction, (1.0, 0.0))
         self.roll_dir = (ux, uy)
         self.roll_t = 0.0
-        self.roll_a = strength_a
-        self.roll_bk = strength_bk
+        # 初始速度与猫的运动速度成正相关
+        self.roll_a = cat_speed * KICK_SPEED_FACTOR
+        self.roll_decay = decay
+        self.rolling = True
+
+    def kick_vec(self, ux: float, uy: float, cat_speed: float = 8.0, decay: float = ROLL_DECAY):
+        # 任意角度版本：方向用真实单位向量，力度模型与 kick 一致
+        n = math.hypot(ux, uy) or 1.0
+        self.roll_dir = (ux / n, uy / n)
+        self.roll_t = 0.0
+        self.roll_a = cat_speed * KICK_SPEED_FACTOR
+        self.roll_decay = decay
         self.rolling = True
 
     def current_speed(self) -> float:
-        return max(0.0, self.roll_a - self.roll_bk * self.roll_t * self.roll_t)
+        return self.roll_a * math.exp(-self.roll_decay * self.roll_t)
 
     def update(self, now: int):
         if self.last_update_time == 0:
@@ -1303,10 +1661,11 @@ class YarnBall:
             bounced = True
 
         if bounced:
+            current = self.current_speed()
             self.set_center((cx, cy))
             norm = math.hypot(ux, uy) or 1.0
             self.roll_dir = (ux / norm, uy / norm)
-            self.roll_a *= 0.55
+            self.roll_a = current * 0.55
             self.roll_t = 0.0
         else:
             self._clamp_inside_window()
@@ -1323,10 +1682,16 @@ class ToyPlayController:
         self.state = "idle"
         self.remaining_bats = 0
         self.last_state_time = 0
+        self._cat_run_speed = 2.0  # 记录猫跑向球时的速度
+        # bat 击球信息
+        self.bat_dir = (1.0, 0.0)      # 真实击球方向（单位向量，任意角度）
+        self.contact_frame = 0
+        self.kicked = False
+        self.bat_repeats = 1           # 一次玩球挥拍次数
 
-    def start(self, now: int, bats: int = 3):
+    def start(self, now: int, bats: Optional[int] = None):
         self.active = True
-        self.remaining_bats = bats
+        self.remaining_bats = random.randint(3, 8) if bats is None else bats
         self.state = "running"
         self._run_to_yarn(now)
 
@@ -1353,14 +1718,15 @@ class ToyPlayController:
 
     def _run_to_yarn(self, now: int):
         direction, target_center = self._compute_run_target()
+        self._cat_run_speed = random.uniform(1.5, 2.5)
         self.cat.set_behavior(
             Behavior(
                 name="run_to_yarn",
                 kind="walk",
                 key=direction,
-                frame_interval_ms=random.randint(55, 80),
+                frame_interval_ms=random.randint(70, 95),
                 move_mode="target",
-                speed=random.uniform(6.5, 9.2),
+                speed=self._cat_run_speed,
                 target=target_center,
                 duration_ms=8000,
                 interruptible=True,
@@ -1370,68 +1736,235 @@ class ToyPlayController:
         self.state = "running"
         self.last_state_time = now
 
+    def _paw_ball_dist(self):
+        _, paws = choose_contact_paw(self.cat, self.yarn.center)
+        bx, by = self.yarn.center
+        hit = self.yarn.radius_world + 10
+        best = min(math.hypot(px - bx, py - by) for px, py in paws)
+        return best, hit
+
     def _start_bat(self, now: int):
         bx, by = self.yarn.center
         cx, cy = self.cat.center
-        direction = direction_from_vector(bx - cx, by - cy)
+        dx, dy = bx - cx, by - cy
+        dist = math.hypot(dx, dy) or 1.0
+        self.bat_dir = (dx / dist, dy / dist)  # 真实方向，任意角度
+
+        direction = direction_from_vector(dx, dy)
         key = paw_key_from_direction(direction)
 
         self.cat.direction = direction
         seq_len = len(ACTIONS.get(key, [])) or 1
-        contact_frame = min(seq_len // 2, seq_len - 1)
-        paw = get_active_paw_world(self.cat, pose_key=key, frame_idx=contact_frame)
+        self.contact_frame = min(seq_len // 2, seq_len - 1)
+
+        # 摆位一次：球贴到接触帧的击球脚
+        paw = get_active_paw_world(self.cat, pose_key=key, frame_idx=self.contact_frame)
         self.yarn.align_to_paw(paw, direction)
 
+        self.kicked = False
+        self.bat_repeats = random.randint(1, 3)
         self.cat.start_action(
             key=key,
             now=now,
             name="bat_yarn",
-            frame_interval_ms=random.randint(60, 90),
-            repeat=1,
+            frame_interval_ms=random.randint(70, 95),
+            repeat=self.bat_repeats,
         )
         self.state = "batting"
         self.last_state_time = now
 
-    def _paw_has_collision(self):
-        _, paws = choose_contact_paw(self.cat, self.yarn.center)
-        bx, by = self.yarn.center
-        hit_dist = self.yarn.radius_world + 7
-        return any(math.hypot(px - bx, py - by) <= hit_dist for px, py in paws)
+    def _do_kick(self, now: int):
+        # 在最后一遍的接触帧那一刻击球，前几遍空挥蓄势
+        if self.kicked:
+            return
+        if self.cat.fi != self.contact_frame:
+            return
+        if self.cat.loop_count < self.bat_repeats - 1:
+            return
+        self.kicked = True
+
+        # 力度随机，10% 玩疯了一发大的
+        if random.random() < 0.10:
+            cat_speed = random.uniform(8.0, 11.0)
+        else:
+            cat_speed = random.uniform(4.0, 7.0)
+
+        ux, uy = self.bat_dir
+        self.yarn.kick_vec(ux, uy, cat_speed=cat_speed)
+
+    def _after_roll(self, now: int):
+        # §3 fun 回升够了或次数用完，自然停
+        if self.remaining_bats <= 0 or self.cat.motives["fun"] > 0.8:
+            self._finish(now)
+            return
+
+        # §3 traits 调概率：curious/energetic 更爱追，lazy 更易失兴趣
+        t = self.cat.traits
+        p_chase = 0.55 + 0.15 * t["curious"] + 0.10 * t["energetic"] - 0.20 * t["lazy"]
+        p_sit = 0.25
+
+        roll = random.random()
+        if roll < p_chase:
+            self._run_to_yarn(now)
+        elif roll < p_chase + p_sit:
+            self.cat.start_action(
+                key=random.choice(["wash_sit", "wash_stand", "rest_1"]),
+                now=now,
+                name="sit_look",
+                frame_interval_ms=160,
+                duration_ms=random.randint(1200, 2500),
+            )
+            self.state = "sit_look"
+            self.last_state_time = now
+        else:
+            self._finish(now)
+
+    def _finish(self, now: int):
+        self.active = False
+        self.state = "idle"
+        self.cat.start_slow_patrol(now)
+
+    def stop(self, now: int):
+        # 外部（点击猫/空白）打断玩球，把猫交还给自主行为
+        self.active = False
+        self.state = "idle"
+        self.cat.start_slow_patrol(now)
 
     def update(self, now: int):
         if not self.active:
+            # §3 猫路过静止球且 fun 低，自主开始玩
+            if self.cat.motives["fun"] < 0.4 and not self.yarn.rolling:
+                best, hit = self._paw_ball_dist()
+                if best <= hit and random.random() < 0.15:
+                    self.start(now)
             return
 
         if self.state == "running":
-            if self._paw_has_collision() or self.cat.behavior.name != "run_to_yarn":
+            if self.cat.behavior.name == "run_to_yarn":
+                best, hit = self._paw_ball_dist()
+                # 近距降速，避免冲过头
+                if best < 45 and self.cat.behavior.speed > 2.0:
+                    self.cat.behavior.speed = 1.8
+                if best <= hit:
+                    self._start_bat(now)
+                    return
+            # 跑到 target 或被打断：兜底直接进 bat，摆位时会修正对齐
+            if self.cat.behavior.name != "run_to_yarn":
                 self._start_bat(now)
 
         elif self.state == "batting":
-            key = self.cat.behavior.key
-            paw = get_active_paw_world(self.cat, pose_key=key, frame_idx=self.cat.fi)
-            self.yarn.align_to_paw(paw, self.cat.direction)
-
+            # 接触帧击球；球在此之前静止停在摆位点
+            self._do_kick(now)
             if self.cat.behavior.name != "bat_yarn":
-                self.yarn.kick(self.cat.direction)
+                if not self.kicked:
+                    # 兜底：动画结束仍未触发接触帧，补一脚
+                    ux, uy = self.bat_dir
+                    self.yarn.kick_vec(ux, uy, cat_speed=random.uniform(4.0, 7.0))
+                    self.kicked = True
                 self.remaining_bats -= 1
                 self.state = "rolling"
                 self.last_state_time = now
 
         elif self.state == "rolling":
             if not self.yarn.rolling:
-                if self.remaining_bats > 0:
+                self._after_roll(now)
+
+        elif self.state == "sit_look":
+            if self.cat.behavior.name != "sit_look":
+                if self.remaining_bats > 0 and random.random() < 0.7:
                     self._run_to_yarn(now)
                 else:
-                    self.active = False
-                    self.state = "idle"
+                    self._finish(now)
+
+# ── Sound bank (§9) ───────────────────────────────────────────────────────────
+SOUND_MAP = {
+    "purr":     "soothing-cat-purr.mp3",
+    "meow":     "sound-of-a-cat39s-quotmeowquot-version-3.mp3",
+    "hiss":     "nervous-cat-released-its-claws.mp3",
+    "unhappy":  "the-sound-when-a-cat-is-unhappy-with-something.mp3",
+    "hungry":   "cry-of-a-hungry-cat.mp3",
+    "ask_pet":  "the-cat-asks-to-be-petted.mp3",
+    "ask_food": "domestic-cat-asks-for-food.mp3",
+    "trouble":  "meowing-of-a-cat-in-trouble.mp3",
+}
+
+class SoundBank:
+    def __init__(self, dir_path="sound"):
+        self.sounds = {}
+        self.last_play = {}
+        self.ok = False
+        try:
+            if not pygame.mixer.get_init():
+                pygame.mixer.init()
+            for key, fname in SOUND_MAP.items():
+                p = os.path.join(dir_path, fname)
+                if os.path.exists(p):
+                    self.sounds[key] = pygame.mixer.Sound(p)
+            self.ok = bool(self.sounds)
+        except Exception:
+            self.ok = False
+
+    def play(self, name, cooldown=1.5):
+        if not self.ok:
+            return
+        s = self.sounds.get(name)
+        if s is None:
+            return
+        now = pygame.time.get_ticks()
+        if now - self.last_play.get(name, -999999) < int(cooldown * 1000):
+            return
+        self.last_play[name] = now
+        try:
+            s.play()
+        except Exception:
+            pass
+
+
+# ── Debug overlay ─────────────────────────────────────────────────────────────
+def draw_debug_overlay(screen, font, cat, toy):
+    rows = [
+        ("fun",       cat.motives["fun"],      (90, 220, 120)),
+        ("energy",    cat.motives["energy"],   (240, 200, 80)),
+        ("social",    cat.motives["social"],   (90, 170, 240)),
+        ("patience",  cat.motives["patience"], (240, 90, 90)),
+        ("relation",  cat.relationship,        (240, 120, 200)),
+    ]
+    h = 16 * len(rows) + 16 + 16 + 16 + 8 + 32
+    bg = pygame.Surface((210, h), pygame.SRCALPHA)
+    bg.fill((0, 0, 0, 150))
+    screen.blit(bg, (4, 4))
+
+    y = 8
+    for label, v, col in rows:
+        screen.blit(font.render(f"{label:9s}{v:.2f}", True, (235, 235, 235)), (8, y))
+        bx, by, bw, bh = 120, y + 5, 80, 8
+        pygame.draw.rect(screen, (55, 55, 65), (bx, by, bw, bh))
+        pygame.draw.rect(screen, col, (bx, by, int(bw * max(0.0, min(1.0, v))), bh))
+        y += 16
+
+    tlabel = "  ".join(f"{k[:2]}{v:.1f}" for k, v in cat.traits.items())
+    screen.blit(font.render(tlabel, True, (200, 200, 160)), (8, y)); y += 16
+    b = cat.behavior
+    screen.blit(font.render(f"beh {b.name}/{b.key}", True, (235, 235, 235)), (8, y)); y += 16
+    screen.blit(font.render(f"toy {toy.state} bats={toy.remaining_bats}", True, (235, 235, 235)), (8, y)); y += 16
+    if cat.hiding:
+        screen.blit(font.render("HIDING (躲)", True, (255, 150, 150)), (8, y)); y += 16
+    screen.blit(font.render(f"phase {cat._day_phase()}", True, (200, 200, 160)), (8, y))
+
 
 # ── Main ──────────────────────────────────────────────────────────────────────
 def main():
     sheet = Image.open(SHEET_PATH).convert("RGBA")
 
+    pygame.mixer.pre_init(44100, -16, 2, 512)
     pygame.init()
+    try:
+        pygame.mixer.init()
+    except Exception:
+        pass
     screen = pygame.display.set_mode((WIN_W, WIN_H))
     pygame.display.set_caption("Cat Pet")
+    font = pygame.font.SysFont("couriernew,monospace,arial", 14)
 
     sdl_win = Window.from_display_module()
     sdl_win.borderless = True
@@ -1443,9 +1976,12 @@ def main():
     yarn_frames = load_yarn_strip(yarn_sheet)
 
     cat = Cat(walk_frames, action_frames)
+    cat.load_state(STATE_PATH)
     yarn = YarnBall(yarn_frames)
     yarn.place_near_cat(cat)
     toy = ToyPlayController(cat, yarn)
+    cat.toy = toy
+    cat.sound = SoundBank("sound")
 
     clock = pygame.time.Clock()
 
@@ -1454,20 +1990,27 @@ def main():
     drag_orig = (0, 0)
     win_orig = (0, 0)
 
-    drag_threshold = 6
+    drag_threshold = 12
     did_drag = False
+    down_on_cat = False
+    down_time = 0
+    pending_mode = None
+    lift_offset = (0, 0)
     show_paws = False
+    show_debug = True
 
     while True:
         now = pygame.time.get_ticks()
 
         for ev in pygame.event.get():
             if ev.type == pygame.QUIT:
+                cat.save_state(STATE_PATH)
                 pygame.quit()
                 sys.exit()
 
             elif ev.type == pygame.KEYDOWN:
                 if ev.key in (pygame.K_q, pygame.K_ESCAPE):
+                    cat.save_state(STATE_PATH)
                     pygame.quit()
                     sys.exit()
 
@@ -1487,6 +2030,9 @@ def main():
                 elif ev.key == pygame.K_p:
                     show_paws = not show_paws
 
+                elif ev.key == pygame.K_d:
+                    show_debug = not show_debug
+
             elif ev.type == pygame.MOUSEBUTTONDOWN:
                 if ev.button == 1:
                     dragging = True
@@ -1494,39 +2040,67 @@ def main():
                     mouse_down_pos = pygame.mouse.get_pos()
                     drag_orig = pygame.mouse.get_pos()
                     win_orig = sdl_win.position
+                    down_on_cat = (cat.rect.collidepoint(mouse_down_pos)
+                                   and not cat.hiding and not cat.lifted)
+                    down_time = now
+                    pending_mode = None
 
                 elif ev.button == 3:
+                    cat.save_state(STATE_PATH)
                     pygame.quit()
                     sys.exit()
 
             elif ev.type == pygame.MOUSEBUTTONUP:
                 if ev.button == 1:
                     dragging = False
-
                     up_pos = pygame.mouse.get_pos()
 
-                    if not did_drag:
+                    if pending_mode == "lift":
+                        cat.drop(now)
+                    elif pending_mode == "pet":
+                        pass  # purr_touched 自然 finish
+                    elif not did_drag:
                         if yarn.hit_rect.collidepoint(up_pos):
-                            toy.start(now)
-                        elif cat.rect.collidepoint(up_pos):
+                            if not toy.active:
+                                toy.start(now)
+                        elif cat.rect.collidepoint(up_pos) and not cat.hiding:
+                            toy.stop(now)
                             cat.handle_cat_touch(up_pos, now)
                         else:
+                            toy.stop(now)
                             cat.handle_world_click(up_pos, now)
+                    pending_mode = None
 
             elif ev.type == pygame.MOUSEMOTION and dragging:
                 mx, my = pygame.mouse.get_pos()
-                dx = mx - drag_orig[0]
-                dy = my - drag_orig[1]
+                if pending_mode == "pet":
+                    if cat.behavior.name != "purr_touched":
+                        cat.purr_when_touched(now)      # 持续抚摸刷新呼噜
+                elif not down_on_cat:
+                    total_dx = mx - mouse_down_pos[0]
+                    total_dy = my - mouse_down_pos[1]
+                    if abs(total_dx) > drag_threshold or abs(total_dy) > drag_threshold:
+                        did_drag = True
+                        sdl_win.position = (
+                            win_orig[0] + (mx - drag_orig[0]),
+                            win_orig[1] + (my - drag_orig[1]),
+                        )
 
-                total_dx = mx - mouse_down_pos[0]
-                total_dy = my - mouse_down_pos[1]
-
-                if abs(total_dx) > drag_threshold or abs(total_dy) > drag_threshold:
-                    did_drag = True
-                    sdl_win.position = (
-                        win_orig[0] + dx,
-                        win_orig[1] + dy,
-                    )
+        # 长按拎起 / 拖动抚摸 判定（每帧检查，因为按住不动时没有 MOUSEMOTION）
+        if dragging and down_on_cat and pending_mode is None:
+            mx, my = pygame.mouse.get_pos()
+            dist = math.hypot(mx - mouse_down_pos[0], my - mouse_down_pos[1])
+            if dist > 6:
+                pending_mode = "pet"
+                cat.purr_when_touched(now)          # 拖动=抚摸
+            elif (now - down_time) > 300 and dist < 4:
+                pending_mode = "lift"
+                lift_offset = (cat.x - mx, cat.y - my)
+                cat.lift(now)                       # 长按=拎起
+        if pending_mode == "lift":
+            mx, my = pygame.mouse.get_pos()
+            cat.x = mx + lift_offset[0]             # 猫跟鼠标
+            cat.y = my + lift_offset[1]
 
         cat.update(now)
         yarn.update(now)
@@ -1534,10 +2108,10 @@ def main():
 
         screen.fill(BG)
 
-        drawables = [
-            (cat.y + CAT_SIZE * 0.82, cat.frame, (int(cat.x), int(cat.y))),
-            (yarn.depth_y, yarn.frame, (int(yarn.x), int(yarn.y))),
-        ]
+        drawables = []
+        if not cat.hiding:
+            drawables.append((cat.y + CAT_SIZE * 0.82, cat.frame, (int(cat.x), int(cat.y))))
+        drawables.append((yarn.depth_y, yarn.frame, (int(yarn.x), int(yarn.y))))
 
         for _, surf, pos in sorted(drawables, key=lambda item: item[0]):
             screen.blit(surf, pos)
@@ -1550,6 +2124,9 @@ def main():
             pygame.draw.circle(screen, (255, 215, 0), (int(ax), int(ay)), 7, 2)
             cx, cy = yarn.center
             pygame.draw.circle(screen, (255, 255, 255), (int(cx), int(cy)), int(yarn.radius_world), 1)
+
+        if show_debug:
+            draw_debug_overlay(screen, font, cat, toy)
 
         pygame.display.flip()
 
