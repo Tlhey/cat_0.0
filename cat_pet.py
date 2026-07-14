@@ -1,20 +1,35 @@
 #!/usr/bin/env python3
 """
-cat_pet.py — Desktop cat pet with behavior scripts.
+cat_pet.py — 桌面宠物猫（v0.2 生活系统版）
 
 Run:
     python3 cat_pet.py
 
-Controls:
-    Left click on cat      touch / pet cat
-    Left click elsewhere   cat runs to clicked point
-    Left drag              move window
-    Space                  random action
-    S                      force deep sleep
-    A                      random attack
-    Y                      force yarn-ball play loop
-    Q / Esc                quit
-    Right click            quit
+一只住在小房间里的懒懒傲娇猫：饿了会讨饭、吃完舔毛顺便打个盹、
+消化好了去猫砂盆（然后跑酷发疯）、白天追着阳光睡、闲了磨爪 /
+看窗外的鸟 / 钻纸箱 / 把花盆推下去。铲屎官的工作是：补粮、补水、
+铲屎、扶花、陪玩、以及在它允许的时候摸两下。
+
+Mouse:
+    点猫              摸猫（它心情好才领情）
+    按住猫拖动        持续抚摸（呼噜）
+    长按猫不动        拎起来（它会不高兴）
+    点食盆 / 水盆     补粮 / 补水
+    点猫砂盆          铲屎
+    点倒下的绿植      扶正
+    点毛线球          逗猫玩球
+    点空地            唤猫过来（它可能装没听见）
+    按空白处拖动      移动窗口
+    Right click       退出
+
+Keys:
+    F 补粮   R 补水   C 铲屎
+    Space 随机动作   S 强制睡觉   A 随机攻击   Y 强制玩球
+    D 状态面板   P 显示脚点   Q / Esc 退出
+
+Debug:
+    环境变量 CAT_FORCE_HOUR=21  锁定时间（看夜晚/黄昏效果）
+    环境变量 CAT_SMOKE_FRAMES=300 CAT_SMOKE_SHOT=/tmp/shot.png  无头冒烟测试
 """
 
 import sys
@@ -26,8 +41,9 @@ from dataclasses import dataclass
 from typing import Optional, Tuple
 
 import pygame
-from pygame._sdl2.video import Window
 from PIL import Image
+
+import room as room_mod
 
 
 # ── Config ────────────────────────────────────────────────────────────────────
@@ -37,12 +53,17 @@ SLOT = 32
 SCALE = 4
 CAT_SIZE = SLOT * SCALE
 
-WIN_W = 480
-WIN_H = 480
+WIN_W = room_mod.ROOM_W        # 640
+WIN_H = room_mod.ROOM_H        # 440
+
+# 房间地面：墙以下才能走
+FLOOR_TOP = room_mod.WALL_H
+CAT_FOOT = int(CAT_SIZE * 0.80)          # 脚底相对贴图顶部的偏移
+CAT_MIN_Y = FLOOR_TOP + 6 - CAT_FOOT     # 保证猫脚踩在地板上
 
 LOOP_FPS = 60
 
-BG = (28, 24, 36)
+BG = (28, 24, 36)   # 素材加载失败时的兜底底色
 
 # New toy sprite. This is a separate object, not baked into the cat sheet,
 # so cat/ball depth sorting can stay correct while the ball rolls away.
@@ -319,7 +340,7 @@ class Cat:
         self.action_frames = action_frames
 
         self.x = random.randint(0, WIN_W - CAT_SIZE)
-        self.y = random.randint(0, WIN_H - CAT_SIZE)
+        self.y = random.randint(CAT_MIN_Y, WIN_H - CAT_SIZE)
 
         self.direction = random.choice(list(self.walk_frames.keys()))
 
@@ -337,7 +358,13 @@ class Cat:
         self.sleep_key_memory = "sleep_3_l"
 
         # ── §0 地基：动机 / 特质 / 关系 ──
-        self.motives = {"fun": 0.6, "energy": 0.75, "social": 0.5, "patience": 1.0}
+        # 全部 0~1、越高越满足：fun 玩够没 / energy 精力 / social 陪伴 /
+        # patience 被摸耐心 / satiety 饱腹 / hydration 水分 /
+        # bladder 憋不憋(高=舒服) / claw 爪子痒不痒(高=不痒)
+        self.motives = {
+            "fun": 0.6, "energy": 0.75, "social": 0.5, "patience": 1.0,
+            "satiety": 0.55, "hydration": 0.7, "bladder": 0.9, "claw": 0.8,
+        }
         self.traits = {
             "lazy": random.uniform(0.6, 1.0),       # 低精力：懒
             "energetic": random.uniform(0.0, 0.25), # 低精力：不旺盛
@@ -347,8 +374,9 @@ class Cat:
         }
         self.relationship = 0.3
         self.last_motives_time = 0
-        self.toy = None  # 由 main 注入，用于自主玩球
+        self.toy = None    # 由 main 注入，用于自主玩球
         self.sound = None  # 由 main 注入，用于发声
+        self.room = None   # 由 main 注入：食盆/水盆/猫砂盆/猫窝/纸箱/抓柱/绿植/阳光
         # §4 hiding / §5 中断恢复 / §8 情境记忆
         self.hiding = False
         self.hide_until = 0
@@ -357,6 +385,18 @@ class Cat:
         self.good_places = []
         self.lifted = False    # 被拎起悬空
         self.lift_phase = None  # rising（过渡）/ holding（静态）
+        # ── §13~§17 生活系统状态 ──
+        self.goto_purpose = None      # run_to 的目的：eat/drink/litter/post/window/box/bed/sun/plant/beg
+        self._goto_pos = None         # 目的地精确站位（到达后吸附）
+        self.digest_until = 0         # 饭后消化窗口：期间 bladder 掉得快
+        self.sleep_spot = None        # 这觉睡在哪：bed / sun / None
+        self.in_box = False           # 是否钻在纸箱里
+        self.window_loops = 0         # 看窗还要看几轮
+        self.begged = 0               # 这一轮空盆讨饭喊了几次
+        self.last_knock = -10 ** 9    # 上次推花盆
+        self.last_litter_complain = -10 ** 9
+        self.last_greet = -10 ** 9    # 上次"迎接回家"
+        self._twitch_saved = None     # 深睡抽动前的帧间隔（REM 做梦）
 
         self.start_slow_patrol(pygame.time.get_ticks())
 
@@ -379,6 +419,10 @@ class Cat:
 
     def set_behavior(self, behavior: Behavior, now: int):
         self.behavior = behavior
+
+        # 只要不是箱子行为，就视为已离开箱子（防中断后卡在"在箱里"状态）
+        if behavior.name not in ("box_settle", "in_box"):
+            self.in_box = False
 
         if behavior.kind == "walk":
             self.direction = behavior.key
@@ -405,6 +449,7 @@ class Cat:
                     duration_ms=999999, interruptible=False), now)
             return
         self._update_motives(now)
+        self._rem_twitch(now)
         self._update_animation(now)
         self._update_movement()
         self._check_finish(now)
@@ -428,25 +473,44 @@ class Cat:
         t = self.traits
         name = self.behavior.name if self.behavior else ""
         dm = dt / 60.0  # 速率单位"每分钟"，折算到 dt 秒
+        phase = self._day_phase()
 
         # traits 乘子
         e_dec = 1.0 + 0.5 * t["energetic"] - 0.4 * t["lazy"]      # 精力旺盛能耗快，懒者慢
         f_dec = 1.0 + 0.5 * t["energetic"] + 0.3 * t["curious"]   # 好动好奇易无聊
         s_dec = 1.0 - 0.5 * t["affectionate"]                     # 黏人者不易孤独
+        # §6 晨昏性：黎明黄昏代谢快，夜里趴着省电
+        e_dec *= {"dawn": 1.25, "day": 1.0, "dusk": 1.25, "night": 0.7}[phase]
 
         # 默认缓变（每分钟）
         m["patience"] += 0.15 * dm                                 # ~7 分钟回满
         m["fun"]      -= 0.05 * f_dec * dm                         # ~20 分钟无聊
         m["social"]   -= 0.02 * s_dec * dm                         # ~50 分钟孤独
         m["energy"]   -= 0.02 * e_dec * dm                         # 基础代谢
-        # 移动消耗：速度越快 energy 掉越多
+        # §13 生活需求缓变
+        m["satiety"]   -= 0.028 * dm                               # ~35 分钟饿一轮（少食多餐）
+        m["hydration"] -= 0.018 * dm
+        m["bladder"]   -= 0.012 * dm
+        if now < self.digest_until:                                # 饭后消化：更快想上厕所
+            m["bladder"] -= 0.45 * dm
+        m["claw"]      -= 0.016 * dm                               # 爪子慢慢变痒（~1 小时想磨一次）
+        # 移动消耗：速度越快 energy/satiety 掉越多
         if self.behavior.kind == "walk" and self.behavior.speed > 0:
-            m["energy"] -= self.behavior.speed * 0.06 * dm
+            m["energy"]  -= self.behavior.speed * 0.06 * dm
+            m["satiety"] -= self.behavior.speed * 0.02 * dm
 
         # 按当前行为叠加
-        if name in ("deep_sleep", "light_sleep", "sleep_purr_fast"):
+        if name in ("deep_sleep", "light_sleep", "sleep_purr_fast", "sunbathe"):
             m["energy"]   += 0.20 * dm + 0.10 * e_dec * dm         # 睡觉回精力，~5 分钟回满
             m["patience"] += 0.02 * dm
+            # §15/§16 睡对地方有加成：猫窝更好睡，太阳里暖洋洋
+            if self.sleep_spot == "bed":
+                m["energy"] += 0.08 * dm
+            in_sun = (self.room is not None and
+                      self.room.point_in_sun(*self.center, now))
+            if self.sleep_spot == "sun" or in_sun:
+                m["energy"]   += 0.05 * dm
+                m["patience"] += 0.06 * dm                          # 晒暖了脾气都好
         elif name == "bat_yarn":
             m["fun"]    += 0.30 * dm                               # 玩球回 fun，~3 分钟回满
             m["energy"] -= 0.04 * dm
@@ -457,17 +521,49 @@ class Cat:
             m["fun"]     += 0.03 * dm                              # energy 已由速度消耗覆盖
         elif name == "annoyed_hiss":
             self.relationship = max(0.0, self.relationship - 0.05 * dm)
+        elif name == "eat_meal":                                   # §13 吃饭：一顿约 +0.25 饱
+            m["satiety"]   += 2.4 * dm
+            m["hydration"] -= 0.15 * dm                            # 干粮越吃越渴
+        elif name == "drink":
+            m["hydration"] += 7.0 * dm                             # 喝水很快
+        elif name == "knead":                                      # §17 踩奶：幼态安抚
+            m["social"] += 0.6 * dm
+            self.relationship = min(1.0, self.relationship + 0.15 * dm)
+        elif name == "in_box":                                     # §17 箱中猫：有安全感
+            m["patience"] += 0.35 * dm
+            m["fun"]      += 0.10 * dm
+        elif name == "window_look":
+            m["fun"]    += 0.35 * dm                               # 云养鸟
+            m["social"] += 0.10 * dm
+        elif name == "scratch_post":
+            m["claw"] += 3.0 * dm
 
         # clamp 0~1
-        for k in ("fun", "energy", "social", "patience"):
+        for k in m:
             m[k] = max(0.0, min(1.0, m[k]))
 
-        # §9 偶发发声：低 fun 饥饿叫、低 fun+social 不满
+        # §9 偶发发声：真饿了喊饿、无聊又孤独发牢骚
         if random.random() < 0.002:
-            if m["fun"] < 0.15:
+            if m["satiety"] < 0.15:
                 self._snd("hungry", 8.0)
             elif m["fun"] < 0.25 and m["social"] < 0.25:
                 self._snd("unhappy", 8.0)
+
+    def _rem_twitch(self, now: int):
+        """§7 REM 做梦：深睡 20s 后偶发肌肉抽动（帧速短暂变快）。"""
+        b = self.behavior
+        if b is None or b.name != "deep_sleep":
+            self._twitch_saved = None
+            return
+        if self._twitch_saved is not None:
+            if now >= self._twitch_until:
+                b.frame_interval_ms = self._twitch_saved
+                self._twitch_saved = None
+            return
+        if now - self.behavior_start_time > 20000 and random.random() < 0.004:
+            self._twitch_saved = b.frame_interval_ms
+            self._twitch_until = now + random.randint(500, 900)
+            b.frame_interval_ms = 110   # 小爪子抖一抖（在追梦里的鸟）
 
     # ── Helpers (§4/§6/§8/§9) ─────────────────────────────────────────────────
     def _snd(self, name, cooldown=1.5):
@@ -475,7 +571,7 @@ class Cat:
             self.sound.play(name, cooldown)
 
     def _day_phase(self):
-        h = time.localtime().tm_hour
+        h = room_mod.Room.hour_now()   # 支持 CAT_FORCE_HOUR 锁定时间
         if 5 <= h < 8:   return "dawn"
         if 8 <= h < 17:  return "day"
         if 17 <= h < 20: return "dusk"
@@ -488,22 +584,33 @@ class Cat:
 
     def _come_back(self, now):
         edge = random.choice(["top", "bottom", "left", "right"])
-        if edge == "top":       self.x, self.y = random.randint(0, WIN_W - CAT_SIZE), 0
+        if edge == "top":       self.x, self.y = random.randint(0, WIN_W - CAT_SIZE), CAT_MIN_Y
         elif edge == "bottom":  self.x, self.y = random.randint(0, WIN_W - CAT_SIZE), WIN_H - CAT_SIZE
-        elif edge == "left":    self.x, self.y = 0, random.randint(0, WIN_H - CAT_SIZE)
-        else:                   self.x, self.y = WIN_W - CAT_SIZE, random.randint(0, WIN_H - CAT_SIZE)
+        elif edge == "left":    self.x, self.y = 0, random.randint(CAT_MIN_Y, WIN_H - CAT_SIZE)
+        else:                   self.x, self.y = WIN_W - CAT_SIZE, random.randint(CAT_MIN_Y, WIN_H - CAT_SIZE)
         self.hiding = False
         self.motives["social"] *= 0.7   # 冷淡期
         self.motives["patience"] = max(self.motives["patience"], 0.5)
         self.start_slow_patrol(now)
 
     def _resume_named(self, name, now):
+        room = self.room
         if name in ("slow_patrol", "walk_change_direction"):
             self.start_slow_patrol(now)
         elif name == "fast_run":
             self.start_fast_run(now)
-        elif name == "deep_sleep":
-            self.start_deep_sleep(now)
+        elif name in ("deep_sleep", "light_sleep"):
+            self.start_deep_sleep(now, spot=self.sleep_spot)
+        elif name == "sunbathe":
+            self.start_sunbathe(now)
+        elif name == "eat_meal" and room is not None and room.bowl_food.amount > 0:
+            self.go_use("eat", room.stand_for("eat"), now)
+        elif name == "drink" and room is not None:
+            self.go_use("drink", room.stand_for("drink"), now)
+        elif name in ("window_look", "window_swat") and room is not None:
+            self.go_use("window", room.stand_for("window"), now)
+        elif name in ("box_settle", "in_box") and room is not None:
+            self.go_use("box", room.stand_for("box"), now)
         else:
             self.start_slow_patrol(now)
 
@@ -521,7 +628,7 @@ class Cat:
         self.lifted = False
         self.lift_phase = None
         self.x = max(0.0, min(self.x, WIN_W - CAT_SIZE))
-        self.y = max(0.0, min(self.y, WIN_H - CAT_SIZE))
+        self.y = max(float(CAT_MIN_Y), min(self.y, WIN_H - CAT_SIZE))
         self.start_slow_patrol(now)
 
     # ── Animation ─────────────────────────────────────────────────────────────
@@ -635,8 +742,8 @@ class Cat:
             self.x = WIN_W - CAT_SIZE
             bounced = True
 
-        if self.y < 0:
-            self.y = 0
+        if self.y < CAT_MIN_Y:        # 墙不能走，脚要踩在地板上
+            self.y = CAT_MIN_Y
             bounced = True
         elif self.y + CAT_SIZE > WIN_H:
             self.y = WIN_H - CAT_SIZE
@@ -701,13 +808,13 @@ class Cat:
     def _finish_behavior(self, now: int):
         name = self.behavior.name
 
-        if name == "deep_sleep":
+        if name in ("deep_sleep", "sunbathe"):
             self.wake_up_sequence(now)
 
         elif name == "light_sleep":
             # 浅睡结束：转深睡或醒
             if random.random() < 0.5:
-                self.start_deep_sleep(now)
+                self.start_deep_sleep(now, spot=self.sleep_spot)
             else:
                 self.wake_up_sequence(now)
 
@@ -724,7 +831,15 @@ class Cat:
             self.run_away_from_last_touch(now)
 
         elif name == "run_away":
-            self.start_slow_patrol(now)
+            # §11 受惊后理毛自我安抚
+            if random.random() < 0.4:
+                self.start_action(
+                    key=random.choice(["wash_sit", "wash_stand"]),
+                    now=now, name="calm_wash",
+                    frame_interval_ms=150, repeat=4,
+                )
+            else:
+                self.start_slow_patrol(now)
 
         elif name.startswith("attack"):
             self.start_action(
@@ -735,19 +850,104 @@ class Cat:
                 repeat=5,
             )
 
+        # ── §13 吃喝 ──
+        elif name == "eat_meal":
+            self._after_meal(now)
+        elif name == "drink":
+            if random.random() < 0.25:
+                self._wash(now, "after_drink_wash", repeat=3)
+            else:
+                self.start_slow_patrol(now)
+        elif name == "beg_food":
+            self._continue_begging(now)
+        elif name == "wait_food":
+            self.begged = 0
+            self.start_slow_patrol(now)
+        elif name == "after_meal_wash":
+            # 吃饱喝足 → 45% 饭困，找地方睡
+            if random.random() < 0.45:
+                self._choose_sleep_spot(now)
+            else:
+                self.start_slow_patrol(now)
+
+        # ── §14 猫砂盆流程：刨 → 蹲 → 埋 → (跑酷) ──
+        elif name == "litter_dig":
+            self.set_behavior(Behavior(
+                name="litter_sit", kind="action", key="rest_1",
+                frame_interval_ms=260, move_mode="still",
+                duration_ms=random.randint(3200, 5200),
+                interruptible=False,          # 上厕所要有隐私
+            ), now)
+        elif name == "litter_sit":
+            self.start_action(
+                key=random.choice(["scratch_l", "scratch_r"]),
+                now=now, name="litter_cover",
+                frame_interval_ms=85, repeat=3,
+            )
+            self.behavior.interruptible = False
+        elif name == "litter_cover":
+            self._finish_litter(now)
+        elif name == "litter_refuse_sniff":
+            self._snd("unhappy", 3.0)
+            self.start_action(
+                key="meow_stand", now=now, name="litter_complain",
+                frame_interval_ms=140, repeat=3,
+            )
+        elif name == "litter_complain":
+            self.start_slow_patrol(now)
+
+        # ── §15 磨爪 / §16 看窗 / §17 纸箱·踩奶·推花盆 ──
+        elif name == "scratch_post":
+            self.motives["claw"] = 1.0
+            self.motives["fun"] = min(1.0, self.motives["fun"] + 0.05)
+            self.start_action(
+                key="yawn_stand", now=now, name="post_stretch",
+                frame_interval_ms=180, repeat=1,
+            )
+        elif name == "post_stretch":
+            self.start_slow_patrol(now)
+
+        elif name == "window_look":
+            self._continue_window(now)
+        elif name == "window_swat":
+            self.window_loops -= 1
+            self._continue_window(now, just_swatted=True)
+
+        elif name == "box_settle":
+            self.set_behavior(Behavior(
+                name="in_box", kind="action",
+                key=random.choice(["sleep_2_l", "sleep_2_r", "rest_3"]),
+                frame_interval_ms=900, move_mode="still",
+                duration_ms=random.randint(16000, 45000),
+                interruptible=True,
+            ), now)
+        elif name == "in_box":
+            self._exit_box(now)
+
+        elif name == "knead":
+            self.start_deep_sleep(now, spot="bed")
+
+        elif name == "knock_plant":
+            self._do_knock_plant(now)
+        elif name in ("flee_scene", "zoomies"):
+            if random.random() < 0.3:
+                self.start_fast_run(now)      # 疯没跑够，再来一圈
+            else:
+                self.start_slow_patrol(now)
+
+        elif name == "loaf":
+            self.start_slow_patrol(now)
+
         elif name in ("wake_yawn", "woken_up", "sleepy_reply"):
             # §11 醒来后理毛
             if random.random() < 0.5:
-                self.start_action(
-                    key=random.choice(["wash_sit", "wash_stand"]),
-                    now=now, name="wake_wash",
-                    frame_interval_ms=150, repeat=5,
-                )
+                self._wash(now, "wake_wash")
             else:
                 self.start_slow_patrol(now)
         else:
-            # §5 中断恢复：有几率回去继续被打断的事
-            if self.pending_resume and random.random() < 0.35:
+            # §5 中断恢复：几率回去继续被打断的事（好奇/精力旺盛的猫更记挂）
+            p_resume = 0.2 + 0.3 * self.traits["curious"] + 0.15 * self.traits["energetic"]
+            if self.pending_resume and random.random() < p_resume:
                 rname = self.pending_resume
                 self.pending_resume = None
                 self._resume_named(rname, now)
@@ -758,6 +958,9 @@ class Cat:
     def _maybe_auto_behavior(self, now: int):
         # toy 控制的行为不被自主切换打断
         if self.behavior.name in ("run_to_yarn", "bat_yarn"):
+            return
+        # 带着目的赶路（去吃饭/上厕所…）时不半路变卦
+        if self.behavior.name == "run_to_target" and self.goto_purpose:
             return
         if now - self.last_auto_change < self.next_auto_change_after:
             return
@@ -770,7 +973,15 @@ class Cat:
         """§1 效用驱动：对候选行为算分，选最高（带 ±10% 扰动）。"""
         m = self.motives
         t = self.traits
+        room = self.room
         jitter = lambda: random.uniform(-0.1, 0.1)
+
+        # ── §13/§14 生理急迫优先级：憋不住/太饿时无视其它一切 ──
+        if room is not None:
+            if m["bladder"] < 0.12 and room.litter.usable():
+                return self.go_use("litter", room.stand_for("litter"), now)
+            if m["satiety"] < 0.12 and room.bowl_food.amount > 0:
+                return self.go_use("eat", room.stand_for("eat"), now)
 
         candidates = []
 
@@ -788,12 +999,13 @@ class Cat:
         candidates.append(("fast_run", s + jitter()))
 
         # wash：放松理毛（懒猫爱舔毛）
-        s = 0.45 + 0.35 * m["patience"] * (0.5 + m["energy"] * 0.5)
+        s = 0.35 + 0.25 * m["patience"] * (0.5 + m["energy"] * 0.5)
         candidates.append(("wash", s + jitter()))
 
-        # meow_idle：social 低想讨关注
-        s = 0.25 + (1.0 - m["social"]) * 0.6
-        candidates.append(("meow_idle", s + jitter()))
+        # meow_idle：social 低想讨关注（不孤独就不叫）
+        if m["social"] < 0.75:
+            s = 0.2 + (1.0 - m["social"]) * 0.5
+            candidates.append(("meow_idle", s + jitter()))
 
         # slow_patrol：基础闲逛（低精力少逛）
         s = 0.3 + m["energy"] * 0.15
@@ -803,15 +1015,66 @@ class Cat:
         s = 0.2 + 0.3 * (0.5 + m["energy"] * 0.5)
         candidates.append(("idle_micro", s + jitter()))
 
+        # §17 面包坐：懒猫招牌
+        s = 0.22 + 0.35 * t["lazy"] * (1.0 - m["energy"] * 0.3)
+        candidates.append(("loaf", s + jitter()))
+
+        if room is not None:
+            # §13 吃饭：饿了才去（satiety 高时对碗没兴趣）
+            if m["satiety"] < 0.75:
+                hunger = 1.0 - m["satiety"]
+                if room.bowl_food.amount > 0:
+                    candidates.append(("eat", hunger * 1.7 + jitter()))
+                elif self.begged < 2:
+                    candidates.append(("beg_food", hunger * 1.4 + jitter()))
+
+            # §13 喝水
+            if m["hydration"] < 0.8 and room.bowl_water.amount > 0.05:
+                candidates.append(("drink", (1.0 - m["hydration"]) * 1.5 + jitter()))
+
+            # §14 猫砂盆：有需求才去；盆太脏则抗议（有冷却）
+            if m["bladder"] < 0.55:
+                if room.litter.usable():
+                    candidates.append(("litter", (1.0 - m["bladder"]) * 1.8 + jitter()))
+                elif m["bladder"] < 0.4 and now - self.last_litter_complain > 90000:
+                    candidates.append(("litter_refuse", (1.0 - m["bladder"]) * 1.6 + jitter()))
+
+            # §15 磨爪：claw 低了就去猫抓柱
+            if m["claw"] < 0.7:
+                s = (1.0 - m["claw"]) * 1.1 * (1.0 + 0.3 * t["energetic"])
+                candidates.append(("scratch_post", s + jitter()))
+
+            # §16 看窗：好奇心驱动
+            if m["fun"] < 0.9:
+                candidates.append(("window_watch", 0.25 + 0.5 * t["curious"] + jitter()))
+
+            # §17 纸箱：if it fits, i sits（胆小猫更爱躲箱子）
+            if not self.in_box:
+                s = 0.2 + 0.35 * t["curious"] + 0.3 * t["skittish"]
+                candidates.append(("box_sit", s + jitter()))
+
+            # §16 晒太阳：光斑在时犯困的猫直奔而去（精力满时没兴趣）
+            sun_active, _, sun_spot, _, _ = room.sun_info(now)
+            if sun_active and sun_spot is not None:
+                s = (0.2 + 0.45 * t["lazy"]) * (1.0 - m["energy"] * 0.75) * 1.8
+                candidates.append(("sunbathe", s + jitter()))
+
+            # §17 推花盆：无聊到发慌的恶作剧（冷却 180s）
+            if (not room.plant.fallen and now - self.last_knock > 180000):
+                s = (1.0 - m["fun"]) * 0.8 * (0.5 + t["curious"])
+                candidates.append(("plant_knock", s + jitter()))
+
         # §6 作息节律修正
         phase = self._day_phase()
         def _pm(n):
             if phase == "night":
                 if n == "deep_sleep": return 1.5
-                if n in ("play_yarn", "fast_run"): return 0.4
+                if n in ("play_yarn", "fast_run", "window_watch"): return 0.4
+                if n == "plant_knock": return 1.3          # 半夜推东西是本能
                 return 0.7
             if phase in ("dawn", "dusk"):
                 if n in ("play_yarn", "fast_run", "slow_patrol"): return 1.4
+                if n == "plant_knock" and phase == "dawn": return 1.5   # 清晨叫早式捣乱
                 return 1.0
             return 1.0
         candidates = [(n, sc * _pm(n)) for n, sc in candidates]
@@ -819,7 +1082,7 @@ class Cat:
         best = max(candidates, key=lambda c: c[1])[0]
 
         if best == "deep_sleep":
-            self.start_deep_sleep(now)
+            self._choose_sleep_spot(now)
         elif best == "play_yarn":
             self.toy.start(now)
         elif best == "fast_run":
@@ -843,11 +1106,58 @@ class Cat:
                 now=now, name="idle_micro",
                 frame_interval_ms=random.randint(130, 180), repeat=2,
             )
+        elif best == "loaf":
+            self.start_loaf(now)
+        elif best == "eat":
+            self.go_use("eat", room.stand_for("eat"), now)
+        elif best == "beg_food":
+            self.go_use("beg", room.stand_for("eat"), now)
+        elif best == "drink":
+            self.go_use("drink", room.stand_for("drink"), now)
+        elif best == "litter":
+            self.go_use("litter", room.stand_for("litter"), now)
+        elif best == "litter_refuse":
+            lx, ly = room.stand_for("litter")
+            self.go_use("litter_refuse", (lx - 52, ly + 14), now)
+        elif best == "scratch_post":
+            self.go_use("post", room.stand_for("post"), now)
+        elif best == "window_watch":
+            self.go_use("window", room.stand_for("window"), now)
+        elif best == "box_sit":
+            self.go_use("box", room.stand_for("box"), now)
+        elif best == "sunbathe":
+            self.go_use("sun", sun_spot, now)
+        elif best == "plant_knock":
+            self.go_use("plant", room.stand_for("plant"), now)
         else:
             self.start_slow_patrol(now)
 
+    def _choose_sleep_spot(self, now: int):
+        """§16 睡哪儿：猫窝 / 阳光光斑 / 原地。"""
+        room = self.room
+        r = random.random()
+        if room is not None:
+            if r < 0.45:
+                return self.go_use("bed", room.stand_for("bed"), now)
+            sun_active, _, sun_spot, _, _ = room.sun_info(now)
+            if r < 0.75 and sun_active and sun_spot is not None:
+                return self.go_use("sun", sun_spot, now)
+        self.start_deep_sleep(now)
+
     # ── High level behaviors ─────────────────────────────────────────────────
     def start_slow_patrol(self, now: int):
+        # §8 偶尔溜达去"有过好事"的地点（被摸得舒服的位置）
+        alive_good = [(x, y) for x, y, exp in self.good_places if exp > now]
+        if alive_good and random.random() < 0.2:
+            gx, gy = random.choice(alive_good)
+            gx += random.uniform(-24, 24)
+            gy += random.uniform(-24, 24)
+            self.run_to((gx + CAT_SIZE / 2, gy + CAT_SIZE / 2), now,
+                        speed=random.uniform(0.5, 0.9))
+            self.behavior.name = "slow_patrol"
+            self.behavior.frame_interval_ms = random.randint(180, 260)
+            return
+
         # §12 偏好高处（窗口顶部）：40% 选上半角度
         if random.random() < 0.4:
             angle = random.uniform(-math.pi, 0)
@@ -921,9 +1231,16 @@ class Cat:
             now,
         )
 
-    def run_to(self, target: Tuple[float, float], now: int):
+    def run_to(self, target: Tuple[float, float], now: int,
+               purpose: Optional[str] = None, speed: Optional[float] = None):
+        # 目标（猫中心）clamp 到地板范围内
+        tx = max(CAT_SIZE / 2, min(target[0], WIN_W - CAT_SIZE / 2))
+        ty = max(CAT_MIN_Y + CAT_SIZE / 2, min(target[1], WIN_H - CAT_SIZE / 2))
+        target = (tx, ty)
+        self.goto_purpose = purpose
+        self._goto_pos = target
+
         cx, cy = self.center
-        tx, ty = target
         direction = direction_from_vector(tx - cx, ty - cy)
 
         self.set_behavior(
@@ -933,7 +1250,7 @@ class Cat:
                 key=direction,
                 frame_interval_ms=random.randint(70, 95),
                 move_mode="target",
-                speed=random.uniform(1.5, 2.5),
+                speed=speed if speed is not None else random.uniform(1.5, 2.5),
                 target=target,
                 duration_ms=8000,
                 interruptible=True,
@@ -941,7 +1258,56 @@ class Cat:
             now,
         )
 
+    def go_use(self, purpose: str, pos: Tuple[float, float], now: int,
+               speed: Optional[float] = None):
+        """带目的地跑向某件家具，到达后由 arrive_at_target 分发。"""
+        if pos is None:
+            return self.start_slow_patrol(now)
+        # 去吃饭/上厕所不用百米冲刺，小跑即可
+        if speed is None:
+            speed = random.uniform(1.1, 1.8)
+        self.run_to(pos, now, purpose=purpose, speed=speed)
+
+    def _snap_to_goto(self):
+        """到达后把猫吸附到精确站位（保证与家具的遮挡关系正确）。"""
+        pos = getattr(self, "_goto_pos", None)
+        if pos:
+            self.x = max(0.0, min(pos[0] - CAT_SIZE / 2, WIN_W - CAT_SIZE))
+            self.y = max(float(CAT_MIN_Y), min(pos[1] - CAT_SIZE / 2, WIN_H - CAT_SIZE))
+        self._goto_pos = None
+
     def arrive_at_target(self, now: int):
+        purpose, self.goto_purpose = self.goto_purpose, None
+
+        if purpose and self.room is not None:
+            self._snap_to_goto()
+            if purpose == "eat":
+                return self.start_eat_meal(now)
+            if purpose == "beg":
+                return self.start_beg(now)
+            if purpose == "drink":
+                return self.start_drink(now)
+            if purpose == "litter":
+                return self.start_litter(now)
+            if purpose == "litter_refuse":
+                return self.start_litter_refuse(now)
+            if purpose == "post":
+                return self.start_scratch_post(now)
+            if purpose == "window":
+                return self.start_window_watch(now)
+            if purpose == "box":
+                return self.start_box_sit(now)
+            if purpose == "sun":
+                return self.start_sunbathe(now)
+            if purpose == "plant":
+                return self.start_knock(now)
+            if purpose == "bed":
+                # §17 睡前踩奶（50%），否则直接窝里睡
+                if random.random() < 0.5:
+                    return self.start_knead(now)
+                return self.start_deep_sleep(now, spot="bed")
+
+        self._goto_pos = None
         roll = random.random()
 
         if roll < 0.45:
@@ -969,7 +1335,243 @@ class Cat:
                 repeat=5,
             )
 
-    def start_deep_sleep(self, now: int):
+    # ── §13-§17 生活行为 ─────────────────────────────────────────────────────
+    def _wash(self, now: int, name: str, repeat: int = 5):
+        self.start_action(
+            key=random.choice(["wash_sit", "wash_stand"]),
+            now=now, name=name,
+            frame_interval_ms=150, repeat=repeat,
+        )
+
+    def on_food_refilled(self, now: int):
+        """§13 铲屎官补粮了：饿着的猫立刻小跑过来。"""
+        self.begged = 0
+        if self.room is None or self.lifted or self.hiding:
+            return
+        cur = self.behavior.name if self.behavior else ""
+        if cur.startswith("litter_") or cur == "eat_meal":
+            return
+        if self.motives["satiety"] < 0.6:
+            self._snd("meow", 1.0)
+            self.go_use("eat", self.room.stand_for("eat"), now,
+                        speed=random.uniform(1.8, 2.4))
+
+    def start_eat_meal(self, now: int):
+        room = self.room
+        if room is None:
+            return self.start_slow_patrol(now)
+        if room.bowl_food.amount <= 0:
+            return self.start_beg(now)
+        room.bowl_food.take(1)
+        # 饭后一段时间消化 → bladder 加速下降（见 _update_motives）
+        self.digest_until = now + random.randint(90000, 150000)
+        self.set_behavior(Behavior(
+            name="eat_meal", kind="action", key="eat_down",
+            frame_interval_ms=random.randint(150, 190), move_mode="still",
+            duration_ms=random.randint(7000, 11000), interruptible=True,
+        ), now)
+
+    def _after_meal(self, now: int):
+        """§13 少食多餐：一份没吃饱可能再来一份；吃饱洗脸、犯困。"""
+        room = self.room
+        if (room is not None and self.motives["satiety"] < 0.62
+                and room.bowl_food.amount > 0 and random.random() < 0.55):
+            return self.start_eat_meal(now)
+        if random.random() < 0.65:
+            self._wash(now, "after_meal_wash", repeat=4)
+        else:
+            self.start_slow_patrol(now)
+
+    def start_drink(self, now: int):
+        room = self.room
+        if room is None or room.bowl_water.amount <= 0.05:
+            return self.start_slow_patrol(now)
+        room.bowl_water.take(0.18)
+        self.set_behavior(Behavior(
+            name="drink", kind="action", key="eat_down",
+            frame_interval_ms=random.randint(180, 230), move_mode="still",
+            duration_ms=random.randint(3500, 6000), interruptible=True,
+        ), now)
+
+    def start_beg(self, now: int):
+        """§13 空碗讨饭：站碗边叫。"""
+        self.begged += 1
+        self._snd("ask_food", 2.0)
+        self.set_behavior(Behavior(
+            name="beg_food", kind="action",
+            key=random.choice(["meow_sit", "meow_stand", "on_hind_legs"]),
+            frame_interval_ms=130, move_mode="still",
+            repeat=4, interruptible=True,
+        ), now)
+
+    def _continue_begging(self, now: int):
+        room = self.room
+        if room is not None and room.bowl_food.amount > 0:
+            return self.go_use("eat", room.stand_for("eat"), now)
+        if self.begged < 2:
+            self.start_beg(now)
+        else:
+            # 讨两次没人理 → 委屈地坐碗边等，耐心值掉一截
+            self.motives["patience"] = max(0.0, self.motives["patience"] - 0.08)
+            self.set_behavior(Behavior(
+                name="wait_food", kind="action", key="rest_2",
+                frame_interval_ms=420, move_mode="still",
+                duration_ms=random.randint(8000, 12000), interruptible=True,
+            ), now)
+
+    # §14 猫砂盆：刨坑 → 蹲坑（不可打扰）→ 埋 → 跑酷
+    def start_litter(self, now: int):
+        self.set_behavior(Behavior(
+            name="litter_dig", kind="action",
+            key=random.choice(["scratch_l", "scratch_r"]),
+            frame_interval_ms=90, move_mode="still",
+            repeat=2, interruptible=False,
+        ), now)
+
+    def _finish_litter(self, now: int):
+        if self.room is not None:
+            self.room.litter.use()
+        self.motives["bladder"] = 1.0
+        if random.random() < 0.65:
+            self.start_zoomies(now)     # 上完厕所满屋疯跑，猫界未解之谜
+        else:
+            self._wash(now, "after_litter_wash", repeat=3)
+
+    def start_zoomies(self, now: int):
+        angle = random.uniform(0, 2 * math.pi)
+        d = direction_from_vector(math.cos(angle), math.sin(angle))
+        self.set_behavior(Behavior(
+            name="zoomies", kind="walk", key=d,
+            frame_interval_ms=random.randint(60, 80), move_mode="direction",
+            speed=random.uniform(2.2, 3.0), move_angle=angle,
+            duration_ms=random.randint(2500, 4000), interruptible=True,
+        ), now)
+
+    def start_litter_refuse(self, now: int):
+        """§14 盆太脏：闻一下 → 嫌弃地抗议。"""
+        self.last_litter_complain = now
+        self.set_behavior(Behavior(
+            name="litter_refuse_sniff", kind="action", key="rest_1",
+            frame_interval_ms=300, move_mode="still",
+            duration_ms=2200, interruptible=True,
+        ), now)
+
+    # §15 猫抓柱
+    def start_scratch_post(self, now: int):
+        self.set_behavior(Behavior(
+            name="scratch_post", kind="action", key="scratch_r",
+            frame_interval_ms=random.randint(80, 100), move_mode="still",
+            repeat=random.randint(4, 6), interruptible=True,
+        ), now)
+
+    # §16 看窗
+    def start_window_watch(self, now: int):
+        self.window_loops = random.randint(2, 4)
+        self._window_step(now)
+
+    def _window_step(self, now: int):
+        self.set_behavior(Behavior(
+            name="window_look", kind="action",
+            key=random.choice(["rest_1", "rest_3", "meow_sit"]),
+            frame_interval_ms=random.randint(420, 600), move_mode="still",
+            duration_ms=random.randint(4000, 7000), interruptible=True,
+        ), now)
+
+    def _continue_window(self, now: int, just_swatted: bool = False):
+        if not just_swatted:
+            self.window_loops -= 1
+        if self.window_loops <= 0:
+            self.motives["fun"] = min(1.0, self.motives["fun"] + 0.1)
+            return self.start_slow_patrol(now)
+        if not just_swatted and random.random() < 0.3:
+            # 看见鸟了！扑玻璃
+            self._snd("meow", 2.5)
+            self.set_behavior(Behavior(
+                name="window_swat", kind="action", key="paw_attack_up",
+                frame_interval_ms=95, move_mode="still",
+                repeat=2, interruptible=True,
+            ), now)
+        else:
+            self._window_step(now)
+
+    # §17 纸箱
+    def start_box_sit(self, now: int):
+        self.in_box = True
+        self.set_behavior(Behavior(
+            name="box_settle", kind="action", key="rest_1",
+            frame_interval_ms=260, move_mode="still",
+            duration_ms=2000, interruptible=True,
+        ), now)
+
+    def _exit_box(self, now: int):
+        self.in_box = False
+        if self.room is not None:
+            bx, by = self.room.stand_for("box")
+            self.x = max(0.0, bx - CAT_SIZE / 2 - random.randint(34, 70))
+            self.y = min(WIN_H - CAT_SIZE, by - CAT_SIZE / 2 + 24)
+        self.motives["fun"] = min(1.0, self.motives["fun"] + 0.08)
+        self.start_slow_patrol(now)
+
+    # §17 踩奶（吃奶动作慢放 + 呼噜）
+    def start_knead(self, now: int):
+        self._snd("purr", 3.0)
+        self.set_behavior(Behavior(
+            name="knead", kind="action", key="eat_down",
+            frame_interval_ms=random.randint(260, 320), move_mode="still",
+            duration_ms=random.randint(6000, 9000), interruptible=True,
+        ), now)
+
+    # §16 晒太阳
+    def start_sunbathe(self, now: int):
+        self.sleep_spot = "sun"
+        self.sleep_key_memory = random.choice(
+            ["sleep_1_l", "sleep_1_r", "sleep_3_l", "sleep_3_r"])
+        self.set_behavior(Behavior(
+            name="sunbathe", kind="action", key=self.sleep_key_memory,
+            frame_interval_ms=1400, move_mode="still",
+            duration_ms=random.randint(30000, 60000), interruptible=True,
+        ), now)
+
+    # §17 面包坐
+    def start_loaf(self, now: int):
+        self.set_behavior(Behavior(
+            name="loaf", kind="action", key="rest_2",
+            frame_interval_ms=520, move_mode="still",
+            duration_ms=random.randint(20000, 50000), interruptible=True,
+        ), now)
+
+    # §17 推花盆
+    def start_knock(self, now: int):
+        room = self.room
+        if room is None or room.plant.fallen:
+            return self.start_slow_patrol(now)
+        self.set_behavior(Behavior(
+            name="knock_plant", kind="action", key="paw_attack_right",
+            frame_interval_ms=110, move_mode="still",
+            repeat=2, interruptible=True,
+        ), now)
+
+    def _do_knock_plant(self, now: int):
+        room = self.room
+        if room is not None and not room.plant.fallen:
+            room.plant.fall()
+            self.last_knock = now
+            self._snd("trouble", 1.0)
+            self.motives["fun"] = min(1.0, self.motives["fun"] + 0.2)
+            # 犯完事撒腿就跑
+            px = room.plant.upright_pos[0]
+            self.set_behavior(Behavior(
+                name="flee_scene", kind="walk", key="left",
+                frame_interval_ms=70, move_mode="away_from",
+                speed=random.uniform(2.0, 2.8),
+                target=(px, self.center[1]),
+                duration_ms=random.randint(1800, 2600), interruptible=True,
+            ), now)
+        else:
+            self.start_slow_patrol(now)
+
+    def start_deep_sleep(self, now: int, spot: Optional[str] = None):
+        self.sleep_spot = spot
         self.sleep_key_memory = random.choice([
             "sleep_1_l", "sleep_1_r",
             "sleep_2_l", "sleep_2_r",
@@ -1005,6 +1607,7 @@ class Cat:
         )
 
     def wake_up_sequence(self, now: int):
+        self.sleep_spot = None
         self.start_action(
             key=random.choice(["yawn_lie", "yawn_sit", "yawn_stand"]),
             now=now,
@@ -1218,13 +1821,45 @@ class Cat:
             return
         self.last_touch_pos = pos
 
+        # §14 上厕所要有隐私：这时候摸只会换来一声抗议
+        if self.behavior.name.startswith("litter_"):
+            self._snd("unhappy", 2.0)
+            return
+
+        # §13 吃饭很专注：70% 无视；被打扰到了火气翻倍
+        if self.behavior.name == "eat_meal":
+            if random.random() < 0.7:
+                return
+            self.motives["patience"] = max(0.0, self.motives["patience"] - 0.1)
+            self.pending_resume = "eat_meal"
+            self._snd("hiss", 2.0)
+            self.start_action(
+                key=random.choice(["hiss_l", "hiss_r"]),
+                now=now, name="annoyed_hiss",
+                frame_interval_ms=100, repeat=3,
+            )
+            return
+
+        # §17 在箱子里被戳：探个头，一半概率被骗出来
+        if self.in_box:
+            self.motives["social"] = min(1.0, self.motives["social"] + 0.02)
+            if random.random() < 0.5:
+                self._exit_box(now)
+            else:
+                self.set_behavior(Behavior(
+                    name="in_box", kind="action", key="meow_lie",
+                    frame_interval_ms=170, move_mode="still",
+                    repeat=2, interruptible=True,
+                ), now)
+            return
+
         # §5 记下被打断的可恢复行为
         if (self.behavior and self.behavior.interruptible
                 and self.behavior.name not in ("purr_touched", "annoyed_hiss", "run_away", "woken_up")):
             self.pending_resume = self.behavior.name
 
         # 每次摸扣耐心（skittish 扣得多）；睡着时不动 patience
-        if self.behavior.name != "deep_sleep":
+        if self.behavior.name not in ("deep_sleep", "sunbathe"):
             self.motives["patience"] = max(0.0, self.motives["patience"] - 0.08 * (1.0 + 0.8 * self.traits["skittish"]))
 
         # §3 玩球中被打断：大概率不理继续玩，小概率转移注意
@@ -1233,8 +1868,8 @@ class Cat:
                 return
             self.toy.stop(now)
 
-        # 睡觉时被摸：呼噜变快或被吵醒（不掉 patience，social 回升）
-        if self.behavior.name == "deep_sleep":
+        # 睡觉/晒太阳时被摸：呼噜变快或被吵醒（不掉 patience，social 回升）
+        if self.behavior.name in ("deep_sleep", "sunbathe"):
             self.motives["social"] = min(1.0, self.motives["social"] + 0.03)
             if self.motives["patience"] < 0.3 or random.random() < 0.3:
                 self._snd("trouble", 3.0)
@@ -1275,8 +1910,8 @@ class Cat:
     def handle_world_click(self, pos: Tuple[int, int], now: int):
         if self.hiding:
             return
-        # 如果正在深睡，小猫可能假装没听见
-        if self.behavior.name == "deep_sleep":
+        # 如果正在深睡/晒太阳，小猫可能假装没听见
+        if self.behavior.name in ("deep_sleep", "sunbathe"):
             roll = random.random()
 
             if roll < 0.70:
@@ -1312,6 +1947,8 @@ class Cat:
             "traits": self.traits,
             "relationship": self.relationship,
         }
+        if self.room is not None:
+            data["room"] = self.room.to_dict()
         try:
             with open(path, "w") as f:
                 json.dump(data, f)
@@ -1323,9 +1960,15 @@ class Cat:
         try:
             with open(path) as f:
                 data = json.load(f)
-            self.motives = data.get("motives", self.motives)
+            loaded = data.get("motives", {})
+            # 只接收已知键，缺的（老存档没有新需求）保持默认值
+            for k in self.motives:
+                if k in loaded:
+                    self.motives[k] = loaded[k]
             self.traits = data.get("traits", self.traits)
             self.relationship = data.get("relationship", self.relationship)
+            if self.room is not None and "room" in data:
+                self.room.from_dict(data["room"])
         except Exception:
             pass
 
@@ -1525,8 +2168,9 @@ class YarnBall:
 
     def __init__(self, frames: list):
         self.frames = frames
-        self.x = WIN_W * 0.60
-        self.y = WIN_H * 0.58
+        # 开局放在地毯上
+        self.x = 336.0
+        self.y = 308.0
 
         self.fi = 0
         self.last_frame_time = 0
@@ -1578,7 +2222,9 @@ class YarnBall:
     def _clamp_inside_window(self):
         r = self.radius_world
         self.x = min(max(self.x, -self.center_offset_x + r), WIN_W - self.center_offset_x - r)
-        self.y = min(max(self.y, -self.center_offset_y + r), WIN_H - self.center_offset_y - r)
+        # 球心不高于地板起始线（墙上不能放球）
+        top = FLOOR_TOP - self.center_offset_y + r
+        self.y = min(max(self.y, top), WIN_H - self.center_offset_y - r)
 
     def place_near_cat(self, cat: Cat):
         paws = get_paw_points_world(cat, pose_key=cat.direction)
@@ -1713,7 +2359,7 @@ class ToyPlayController:
         target_center_x = desired_paw_x - px_src * SCALE + CAT_SIZE / 2
         target_center_y = desired_paw_y - py_src * SCALE + CAT_SIZE / 2
         target_center_x = min(max(target_center_x, CAT_SIZE / 2), WIN_W - CAT_SIZE / 2)
-        target_center_y = min(max(target_center_y, CAT_SIZE / 2), WIN_H - CAT_SIZE / 2)
+        target_center_y = min(max(target_center_y, CAT_MIN_Y + CAT_SIZE / 2), WIN_H - CAT_SIZE / 2)
         return direction, (target_center_x, target_center_y)
 
     def _run_to_yarn(self, now: int):
@@ -1822,7 +2468,11 @@ class ToyPlayController:
     def _finish(self, now: int):
         self.active = False
         self.state = "idle"
-        self.cat.start_slow_patrol(now)
+        # §11 玩累了先舔两下毛再走
+        if random.random() < 0.5:
+            self.cat._wash(now, "after_play_wash", repeat=3)
+        else:
+            self.cat.start_slow_patrol(now)
 
     def stop(self, now: int):
         # 外部（点击猫/空白）打断玩球，把猫交还给自主行为
@@ -1923,14 +2573,18 @@ class SoundBank:
 # ── Debug overlay ─────────────────────────────────────────────────────────────
 def draw_debug_overlay(screen, font, cat, toy):
     rows = [
-        ("fun",       cat.motives["fun"],      (90, 220, 120)),
-        ("energy",    cat.motives["energy"],   (240, 200, 80)),
-        ("social",    cat.motives["social"],   (90, 170, 240)),
-        ("patience",  cat.motives["patience"], (240, 90, 90)),
-        ("relation",  cat.relationship,        (240, 120, 200)),
+        ("fun",       cat.motives["fun"],       (90, 220, 120)),
+        ("energy",    cat.motives["energy"],    (240, 200, 80)),
+        ("social",    cat.motives["social"],    (90, 170, 240)),
+        ("patience",  cat.motives["patience"],  (240, 90, 90)),
+        ("satiety",   cat.motives["satiety"],   (250, 160, 60)),
+        ("hydration", cat.motives["hydration"], (110, 200, 250)),
+        ("bladder",   cat.motives["bladder"],   (190, 160, 90)),
+        ("claw",      cat.motives["claw"],      (180, 180, 180)),
+        ("relation",  cat.relationship,         (240, 120, 200)),
     ]
-    h = 16 * len(rows) + 16 + 16 + 16 + 8 + 32
-    bg = pygame.Surface((210, h), pygame.SRCALPHA)
+    h = 16 * len(rows) + 16 + 16 + 16 + 16 + 8 + 32
+    bg = pygame.Surface((216, h), pygame.SRCALPHA)
     bg.fill((0, 0, 0, 150))
     screen.blit(bg, (4, 4))
 
@@ -1947,6 +2601,13 @@ def draw_debug_overlay(screen, font, cat, toy):
     b = cat.behavior
     screen.blit(font.render(f"beh {b.name}/{b.key}", True, (235, 235, 235)), (8, y)); y += 16
     screen.blit(font.render(f"toy {toy.state} bats={toy.remaining_bats}", True, (235, 235, 235)), (8, y)); y += 16
+    room = cat.room
+    if room is not None:
+        rline = (f"food{int(room.bowl_food.amount)}/5 "
+                 f"water{int(room.bowl_water.amount * 100)}% "
+                 f"box{room.litter.dirt}d "
+                 f"plant{'X' if room.plant.fallen else 'O'}")
+        screen.blit(font.render(rline, True, (200, 200, 160)), (8, y)); y += 16
     if cat.hiding:
         screen.blit(font.render("HIDING (躲)", True, (255, 150, 150)), (8, y)); y += 16
     screen.blit(font.render(f"phase {cat._day_phase()}", True, (200, 200, 160)), (8, y))
@@ -1966,8 +2627,15 @@ def main():
     pygame.display.set_caption("Cat Pet")
     font = pygame.font.SysFont("couriernew,monospace,arial", 14)
 
-    sdl_win = Window.from_display_module()
-    sdl_win.borderless = True
+    # 无边框窗口（headless/不支持 _sdl2 时静默跳过）
+    sdl_win = None
+    if os.environ.get("SDL_VIDEODRIVER") != "dummy":
+        try:
+            from pygame._sdl2.video import Window
+            sdl_win = Window.from_display_module()
+            sdl_win.borderless = True
+        except Exception:
+            sdl_win = None
 
     walk_frames = load_all(sheet, WALK)
     action_frames = load_all(sheet, ACTIONS)
@@ -1975,10 +2643,11 @@ def main():
     yarn_sheet = Image.open(YARN_SHEET_PATH).convert("RGBA")
     yarn_frames = load_yarn_strip(yarn_sheet)
 
+    room = room_mod.Room()
     cat = Cat(walk_frames, action_frames)
-    cat.load_state(STATE_PATH)
+    cat.room = room
+    cat.load_state(STATE_PATH)          # 猫 + 家具状态一起恢复
     yarn = YarnBall(yarn_frames)
-    yarn.place_near_cat(cat)
     toy = ToyPlayController(cat, yarn)
     cat.toy = toy
     cat.sound = SoundBank("sound")
@@ -1998,6 +2667,10 @@ def main():
     lift_offset = (0, 0)
     show_paws = False
     show_debug = True
+
+    # 无头冒烟测试钩子：跑 N 帧后自动退出（可顺带截图）
+    smoke_frames = int(os.environ.get("CAT_SMOKE_FRAMES", "0") or 0)
+    frame_no = 0
 
     while True:
         now = pygame.time.get_ticks()
@@ -2027,11 +2700,35 @@ def main():
                 elif ev.key == pygame.K_y:
                     toy.start(now)
 
+                elif ev.key == pygame.K_f:      # 补猫粮
+                    room.bowl_food.refill()
+                    cat.on_food_refilled(now)
+
+                elif ev.key == pygame.K_r:      # 换水
+                    room.bowl_water.refill()
+
+                elif ev.key == pygame.K_c:      # 铲屎
+                    room.litter.clean()
+
                 elif ev.key == pygame.K_p:
                     show_paws = not show_paws
 
                 elif ev.key == pygame.K_d:
                     show_debug = not show_debug
+
+            elif ev.type == getattr(pygame, "WINDOWFOCUSGAINED", -1):
+                # §10 回家迎接：关系好 + 想社交 + 4 分钟冷却
+                if (cat.relationship > 0.5 and cat.motives["social"] < 0.6
+                        and now - cat.last_greet > 240000
+                        and not cat.hiding and not cat.lifted
+                        and not cat.behavior.name.startswith("litter_")):
+                    cat.last_greet = now
+                    cat._snd("meow", 1.0)
+                    cat.start_action(
+                        key=random.choice(["meow_stand", "meow_sit"]),
+                        now=now, name="greet_home",
+                        frame_interval_ms=130, repeat=3,
+                    )
 
             elif ev.type == pygame.MOUSEBUTTONDOWN:
                 if ev.button == 1:
@@ -2039,7 +2736,7 @@ def main():
                     did_drag = False
                     mouse_down_pos = pygame.mouse.get_pos()
                     drag_orig = pygame.mouse.get_pos()
-                    win_orig = sdl_win.position
+                    win_orig = sdl_win.position if sdl_win else (0, 0)
                     down_on_cat = (cat.rect.collidepoint(mouse_down_pos)
                                    and not cat.hiding and not cat.lifted)
                     down_time = now
@@ -2066,6 +2763,8 @@ def main():
                         elif cat.rect.collidepoint(up_pos) and not cat.hiding:
                             toy.stop(now)
                             cat.handle_cat_touch(up_pos, now)
+                        elif room.handle_click(up_pos, now, cat):
+                            pass  # 点到家具：补粮/换水/铲屎/扶花
                         else:
                             toy.stop(now)
                             cat.handle_world_click(up_pos, now)
@@ -2081,10 +2780,11 @@ def main():
                     total_dy = my - mouse_down_pos[1]
                     if abs(total_dx) > drag_threshold or abs(total_dy) > drag_threshold:
                         did_drag = True
-                        sdl_win.position = (
-                            win_orig[0] + (mx - drag_orig[0]),
-                            win_orig[1] + (my - drag_orig[1]),
-                        )
+                        if sdl_win:
+                            sdl_win.position = (
+                                win_orig[0] + (mx - drag_orig[0]),
+                                win_orig[1] + (my - drag_orig[1]),
+                            )
 
         # 长按拎起 / 拖动抚摸 判定（每帧检查，因为按住不动时没有 MOUSEMOTION）
         if dragging and down_on_cat and pending_mode is None:
@@ -2106,9 +2806,12 @@ def main():
         yarn.update(now)
         toy.update(now)
 
-        screen.fill(BG)
+        # ── 绘制：天空 → 墙地 → 阳光 → 深度排序（家具 + 猫 + 球）──
+        room.draw_sky(screen, now)
+        room.draw_bg(screen)
+        room.draw_sun(screen, now)
 
-        drawables = []
+        drawables = list(room.drawables())
         if not cat.hiding:
             drawables.append((cat.y + CAT_SIZE * 0.82, cat.frame, (int(cat.x), int(cat.y))))
         drawables.append((yarn.depth_y, yarn.frame, (int(yarn.x), int(yarn.y))))
@@ -2129,6 +2832,15 @@ def main():
             draw_debug_overlay(screen, font, cat, toy)
 
         pygame.display.flip()
+
+        frame_no += 1
+        if smoke_frames and frame_no >= smoke_frames:
+            shot = os.environ.get("CAT_SMOKE_SHOT")
+            if shot:
+                pygame.image.save(screen, shot)
+            cat.save_state(STATE_PATH)
+            pygame.quit()
+            return
 
         clock.tick(LOOP_FPS)
 
